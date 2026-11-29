@@ -198,6 +198,37 @@ class HostSuccessorContractTest < Minitest::Test
     end
   end
 
+  def test_trial_plist_stays_on_native_volume_while_evidence_stays_on_artifact_volume
+    host = Engine::SessionDisplayPhysicalTrial.new
+    host.instance_variable_set(:@transaction, @root)
+    bytes = "verified launch fixture"
+    host.send(:stage_native_launch_plist!, bytes)
+    staged = host.instance_variable_get(:@trial_plist)
+    dir = File.dirname(staged)
+    assert_equal File.realpath(Engine::Util.capture!("/usr/bin/getconf", "DARWIN_USER_TEMP_DIR").strip), File.dirname(dir)
+    assert_equal File.stat("/System/Volumes/Data").dev, File.stat(staged).dev
+    refute_equal File.stat(@root).dev, File.stat(staged).dev
+    assert_equal 0o700, File.stat(dir).mode & 0o777
+    assert_equal 0o600, File.stat(staged).mode & 0o777
+    assert host.send(:verify_native_launch_plist!)
+    File.chmod(0o644, staged)
+    assert_raises(Engine::Failure) { host.send(:verify_native_launch_plist!) }
+    File.chmod(0o600, staged)
+    File.write(staged, bytes + "modified")
+    assert_raises(Engine::Failure) { host.send(:verify_native_launch_plist!) }
+    File.write(staged, bytes)
+    File.rename(staged, staged + ".original")
+    File.write(staged, bytes)
+    File.chmod(0o600, staged)
+    assert_raises(Engine::Failure) { host.send(:remove_native_launch_plist!) }
+    assert File.file?(staged)
+    File.unlink(staged)
+    File.rename(staged + ".original", staged)
+    host.send(:remove_native_launch_plist!)
+    refute File.exist?(dir)
+    assert File.file?(File.join(@root, "baseline-manifest"))
+  end
+
   def test_trial_watchdog_restores_on_parent_exit_and_releases_only_its_own_lock
     lock = File.join(@root, "trial.lock")
     Dir.mkdir(lock, 0o700)

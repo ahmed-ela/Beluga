@@ -123,7 +123,6 @@ module OpenSteamerV91Cutover
       stage_post_stop_evidence!(capsule)
       @label = "org.example.opensteamer.session-display-trial-#{SecureRandom.uuid.downcase}"
       @job = "#{DOMAIN}/#{@label}"
-      @trial_plist = File.join(@transaction, "candidate.plist")
       @trial_log = File.join(@transaction, "trial.stdout")
       @result_path = File.join(@transaction, "phone-cycle.json")
       @candidate_app = capsule.paths.fetch(:candidate)
@@ -135,16 +134,17 @@ module OpenSteamerV91Cutover
       verify_restore_plist!
       @original_plist_identity = file_identity(@restore_plist)
       @saved_pairing = PairingMetadata.observe!
-      write_trial_plist!
       original = @predecessor_runtime
       completed = false
       begin
+        write_trial_plist!
         create_owned_directory!(Pins.fetch(:V91_LOCK), 0o700, "test/production exclusion") { |id| @lock_identity = id }
         verify_retry_namespace_after_lock!
         start_route_monitor!
         capsule.verify!
         verify_post_stop_evidence!(capsule)
         @session = verify_live_v90!(@session)
+        verify_native_launch_plist!
         route_monitor_clean!
         # The watchdog is active before the first potentially partial launchd request.
         Thread.handle_interrupt(Interrupt => :never) { start_restoration_watchdog! }
@@ -153,7 +153,9 @@ module OpenSteamerV91Cutover
         command!("/bin/launchctl", "bootout", Pins.fetch(:LAUNCH_LABEL))
         wait_until!(22, "predecessor failed to release its lock and desktop") { runtime_absent? }
         route_monitor_clean!
+        verify_native_launch_plist!
         command!("/bin/launchctl", "bootstrap", DOMAIN, @trial_plist)
+        verify_native_launch_plist!
         wait_until!(95, "trial candidate did not become available with a landscape desktop") do
           begin
             @trial_pid = trial_identity!
@@ -192,6 +194,7 @@ module OpenSteamerV91Cutover
         Util.fail!("trial host generation changed") unless trial_identity! == @trial_pid && strict_lock_record.fetch(:nonce) == @trial_nonce
         SessionFence.observe!(@trial_log, @trial_pid, @trial_nonce)
         probe_headless_display!
+        verify_native_launch_plist!
         route_monitor_clean!
         verify_pairing_metadata!
         completed = true
@@ -210,6 +213,7 @@ module OpenSteamerV91Cutover
                   remove_empty_directory_exact!(Pins.fetch(:V91_LOCK), @lock_identity)
                   @lock_identity = nil
                 end
+                remove_native_launch_plist! if restored
               ensure
                 finish_watchdog!
               end
@@ -267,7 +271,61 @@ module OpenSteamerV91Cutover
       parsed["StandardErrorPath"] = err
       [err, @trial_log].each { |f| write_durable(f, "", 0o600, exclusive: true) }
       plist = Util.capture!("/usr/bin/plutil", "-convert", "xml1", "-o", "-", "-", stdin_data: JSON.generate(parsed))
-      write_durable(@trial_plist, plist, 0o600, exclusive: true)
+      stage_native_launch_plist!(plist)
+    end
+
+    # launchd checks the owner from its own context. On a noowners external
+    # volume the same file can appear owned by the caller to our user process.
+    def native_launch_parent!
+      dir = File.realpath(Util.capture!("/usr/bin/getconf", "DARWIN_USER_TEMP_DIR").strip)
+      Util.fail!("launchd staging requires the system-provided native user temp directory") unless
+        dir.match?(%r{\A/private/var/folders/[a-z0-9_]{2}/[a-z0-9_]+/T\z}) &&
+        File.stat(dir).dev == File.stat("/System/Volumes/Data").dev
+      # macOS owns the metadata format of this parent (com.apple.rootless and
+      # SF_NOUNLINK); only the freshly created child must have empty metadata.
+      st = File.lstat(dir)
+      Util.fail!("native temp directory permissions changed") unless st.directory? &&
+        st.uid == Process.euid && (st.mode & 0o7777) == 0o700 &&
+        !Util.capture!("/bin/ls", "-lde", dir).lines.first.to_s.split.first.to_s.include?("+")
+      dir
+    end
+
+    def stage_native_launch_plist!(bytes)
+      @launch_parent = native_launch_parent!
+      @launch_parent_identity = file_identity(@launch_parent)
+      @launch_directory = File.join(@launch_parent, "beluga-trial-launch-#{SecureRandom.uuid}")
+      create_owned_directory!(@launch_directory, 0o700, "private native launch directory") { |id| @launch_directory_identity = id }
+      @trial_plist = File.join(@launch_directory, "candidate.plist")
+      @trial_plist_sha = Digest::SHA256.hexdigest(bytes)
+      write_durable(@trial_plist, bytes, 0o600, exclusive: true) { |id| @trial_plist_identity = id }
+      verify_native_launch_plist!
+    end
+
+    def verify_native_launch_directory!
+      Util.fail!("native launch parent changed") unless @launch_parent == native_launch_parent! &&
+        File.dirname(@launch_directory) == @launch_parent && File.realpath(@launch_directory) == @launch_directory
+      assert_identity!(@launch_parent, @launch_parent_identity, "native launch parent")
+      assert_identity!(@launch_directory, @launch_directory_identity, "private launch directory")
+      Util.directory!(@launch_directory, "private launch directory", owner: Process.euid, mode: 0o700)
+    end
+
+    def verify_native_launch_plist!
+      verify_native_launch_directory!
+      Util.fail!("trial launch plist escaped its private directory") unless
+        @trial_plist == File.join(@launch_directory, "candidate.plist") && File.realpath(@trial_plist) == @trial_plist
+      assert_identity!(@trial_plist, @trial_plist_identity, "trial launch plist")
+      Util.exact_file!(@trial_plist, @trial_plist_sha, "trial launch plist", owner: Process.euid, mode: 0o600, links: 1)
+      true
+    end
+
+    def remove_native_launch_plist!
+      return unless @launch_directory_identity
+      verify_native_launch_directory!
+      if @trial_plist_identity
+        verify_native_launch_plist!
+        unlink_exact!(@trial_plist, @trial_plist_identity)
+      end
+      remove_empty_directory_exact!(@launch_directory, @launch_directory_identity)
     end
 
     def trial_identity!
@@ -283,6 +341,14 @@ module OpenSteamerV91Cutover
       if present?(@job)
         state = registration!(@job)
         Util.fail!("trial job no longer belongs to this run") unless state[:path] == @trial_plist
+        # A replaced file cannot establish job ownership. A running job can still
+        # be identified independently so restoring the original remains possible.
+        begin
+          verify_native_launch_plist!
+        rescue Failure, Errno::ENOENT
+          raise unless state[:pid]
+          verify_dynamic_process!(state[:pid], expected_cdhash: @candidate_cdhash, app: @candidate_app)
+        end
         command!("/bin/launchctl", "bootout", @job)
       end
       verify_restore_plist!
@@ -329,6 +395,7 @@ module OpenSteamerV91Cutover
             restore_original!
           end
           remove_empty_directory_exact!(Pins.fetch(:V91_LOCK), @lock_identity) if File.directory?(Pins.fetch(:V91_LOCK))
+          remove_native_launch_plist!
         end
         exit!(0)
       rescue Exception => error
