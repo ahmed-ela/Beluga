@@ -123,6 +123,8 @@ public final class ScreenVideoCaptureSource: @unchecked Sendable {
     private let maximumWidth: Int
     private let framesPerSecond: Int
     private let consumer: ScreenVideoSampleConsumer
+    private typealias VerifiedSessionMode = (requirement: ScreenVideoDisplayRequirement, mode: ScreenVideoDisplayModeSnapshot)
+    private let sessionModeProvider: ScreenVideoSessionModeProvider?
     private let displayModeSnapshotProvider: ScreenVideoDisplayModeSnapshotProvider
     private let makeStopWatchdog: @Sendable () -> Task<Void, Never>?
     private let logger: Logger
@@ -151,11 +153,13 @@ public final class ScreenVideoCaptureSource: @unchecked Sendable {
         framesPerSecond: Int,
         consumer: ScreenVideoSampleConsumer,
         displayModeSnapshotProvider: ScreenVideoDisplayModeSnapshotProvider? = nil,
+        sessionModeProvider: ScreenVideoSessionModeProvider? = nil,
         makeStopWatchdog: @escaping @Sendable () -> Task<Void, Never>? = { nil },
         logger: Logger
     ) {
         self.displayID = displayID
         self.displayRequirement = displayRequirement
+        self.sessionModeProvider = sessionModeProvider
         self.maximumWidth = maximumWidth
         self.framesPerSecond = framesPerSecond
         self.consumer = consumer
@@ -302,9 +306,9 @@ public final class ScreenVideoCaptureSource: @unchecked Sendable {
             )
             try ensureStartWasNotCancelled()
             let display = try selectDisplay(from: content.displays)
-            try validateDisplayRequirement(for: display.displayID)
+            let verifiedMode = try await validateDisplayRequirement(for: display.displayID)
             let filter = SCContentFilter(display: display, excludingWindows: [])
-            let sourceFormat = try await activeSourceFormat(for: display, filter: filter)
+            let sourceFormat = try await activeSourceFormat(for: display, filter: filter, verifiedMode: verifiedMode)
             let dimensions = try ScreenVideoOutputPolicy.outputDimensions(
                 source: sourceFormat.dimensions,
                 maximumWidth: maximumWidth
@@ -384,7 +388,7 @@ public final class ScreenVideoCaptureSource: @unchecked Sendable {
 
             do {
                 try ensureStartWasNotCancelled()
-                try validateDisplayRequirement(for: display.displayID)
+                _ = try await validateDisplayRequirement(for: display.displayID)
                 let postStartContent = try await SCShareableContent.excludingDesktopWindows(
                     false,
                     onScreenWindowsOnly: true
@@ -393,14 +397,15 @@ public final class ScreenVideoCaptureSource: @unchecked Sendable {
                 guard postStartDisplay.displayID == display.displayID else {
                     throw ScreenVideoCaptureError.displayModeChangedDuringStart(display.displayID)
                 }
-                try validateDisplayRequirement(for: postStartDisplay.displayID)
+                let postStartMode = try await validateDisplayRequirement(for: postStartDisplay.displayID)
                 let postStartFilter = SCContentFilter(
                     display: postStartDisplay,
                     excludingWindows: []
                 )
                 let postStartSourceFormat = try await activeSourceFormat(
                     for: postStartDisplay,
-                    filter: postStartFilter
+                    filter: postStartFilter,
+                    verifiedMode: postStartMode
                 )
                 guard try ScreenVideoSourceDimensionPolicy.isStableAcrossStart(
                     before: sourceFormat.dimensions,
@@ -738,10 +743,15 @@ public final class ScreenVideoCaptureSource: @unchecked Sendable {
     }
 
     /// Re-proves an owned display's identity and topology around every native capture start.
-    private func validateDisplayRequirement(for selectedDisplayID: UInt32) throws {
-        guard let displayRequirement else { return }
+    private func validateDisplayRequirement(for selectedDisplayID: UInt32) async throws -> VerifiedSessionMode? {
+        guard let displayRequirement else { return nil }
         guard displayID == selectedDisplayID else {
             throw ScreenVideoCaptureError.displayIdentityMismatch(selectedDisplayID)
+        }
+
+        if let sessionModeProvider {
+            let mode = try await sessionModeProvider(selectedDisplayID, displayRequirement)
+            return (displayRequirement, mode)
         }
 
         // Two slots are sufficient to disprove the required sole-display topology and avoid a
@@ -778,16 +788,18 @@ public final class ScreenVideoCaptureSource: @unchecked Sendable {
         ) else {
             throw ScreenVideoCaptureError.displayIdentityMismatch(selectedDisplayID)
         }
+        return nil
     }
 
     /// Preserves ScreenCaptureKit's established logical sizing for ordinary displays while
     /// OpenSteamer virtual displays stream the active Retina framebuffer at full resolution.
     private func activeSourceFormat(
         for display: SCDisplay,
-        filter: SCContentFilter
+        filter: SCContentFilter,
+        verifiedMode: VerifiedSessionMode?
     ) async throws -> ScreenVideoActiveSourceFormat {
-        let vendorID = CGDisplayVendorNumber(display.displayID)
-        let productID = CGDisplayModelNumber(display.displayID)
+        let vendorID = verifiedMode?.requirement.vendorID ?? CGDisplayVendorNumber(display.displayID)
+        let productID = verifiedMode?.requirement.productID ?? CGDisplayModelNumber(display.displayID)
         guard try ScreenVideoSourceDimensionPolicy.dimensionKind(
             vendorID: vendorID,
             productID: productID
@@ -801,7 +813,12 @@ public final class ScreenVideoCaptureSource: @unchecked Sendable {
                 authoritativeDisplayBounds: nil
             )
         }
-        let mode = try await displayModeSnapshotProvider(display.displayID)
+        let mode: ScreenVideoDisplayModeSnapshot
+        if let verifiedMode {
+            mode = verifiedMode.mode
+        } else {
+            mode = try await displayModeSnapshotProvider(display.displayID)
+        }
         guard mode.logicalDimensions.width >= 2,
               mode.logicalDimensions.height >= 2,
               mode.pixelDimensions.width >= 2,

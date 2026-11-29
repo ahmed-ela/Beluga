@@ -859,6 +859,10 @@ actor WorldwideScreenService {
     private let invitation: RemoteInvitationCode?
     private let signaling: RendezvousSignalingClient
     private let icePolicy: WebRTCICEPolicy
+    private let phoneDesktop: PhoneSessionDesktop?
+    private let desktopSessionID = UUID()
+    private var desktopAcquisition: Task<Void, Error>?
+    private var desktopHealthRevision: UInt64 = 0
     private let screenDisplayID: UInt32?
     private let screenDisplayRequirement: ScreenVideoDisplayRequirement?
     private let systemAudioDisplayID: UInt32?
@@ -1241,6 +1245,7 @@ actor WorldwideScreenService {
         remoteMediaController: any MacRemoteMediaControlling =
             MacSystemNowPlayingController(),
         captureLifetime: CaptureServiceLifetime? = nil,
+        phoneDesktop: PhoneSessionDesktop? = nil,
         iPhoneMicrophoneForwardingPolicy:
             WorldwideIPhoneMicrophoneForwardingPolicy = .enabled,
         makeServiceTeardownWatchdog: @escaping @Sendable () -> Task<Void, Never>? = { nil },
@@ -1263,6 +1268,7 @@ actor WorldwideScreenService {
             role: .host
         )
         icePolicy = forceRelay ? .relayOnly : .directPreferred
+        self.phoneDesktop = phoneDesktop
         self.screenDisplayID = screenDisplayID
         self.screenDisplayRequirement = screenDisplayRequirement
         self.systemAudioDisplayID = systemAudioDisplayID
@@ -1325,6 +1331,7 @@ actor WorldwideScreenService {
         remoteMediaController: any MacRemoteMediaControlling =
             MacSystemNowPlayingController(),
         captureLifetime: CaptureServiceLifetime? = nil,
+        phoneDesktop: PhoneSessionDesktop? = nil,
         iPhoneMicrophoneForwardingPolicy:
             WorldwideIPhoneMicrophoneForwardingPolicy = .enabled,
         makeServiceTeardownWatchdog: @escaping @Sendable () -> Task<Void, Never>? = { nil },
@@ -1346,6 +1353,7 @@ actor WorldwideScreenService {
             role: .host
         )
         icePolicy = forceRelay ? .relayOnly : .directPreferred
+        self.phoneDesktop = phoneDesktop
         self.screenDisplayID = screenDisplayID
         self.screenDisplayRequirement = screenDisplayRequirement
         self.systemAudioDisplayID = systemAudioDisplayID
@@ -1467,6 +1475,7 @@ actor WorldwideScreenService {
                     "Worldwide retained system audio stop remained unconfirmed"
                 )
             }
+            await restoreDesktopAfterNativeStop()
             return
         }
         let plan = beginStop()
@@ -1486,6 +1495,7 @@ actor WorldwideScreenService {
         let teardownWatchdog = makeServiceTeardownWatchdog()
         isStopped = true
         stopIsInProgress = true
+        desktopAcquisition?.cancel()
         let ownerStopOrigin = networkAdaptationActualStopPublicationOrigin()
         let usesActualOwnerStop = ownerStopOrigin != nil
         if let ownerStopOrigin { applyNativeOwnerStopPublication(.endShow, origin: ownerStopOrigin) }
@@ -1628,6 +1638,7 @@ actor WorldwideScreenService {
                 )
             }
         }
+        await restoreDesktopAfterNativeStop()
         await signaling.close()
         completionContinuation.yield(())
         completionContinuation.finish()
@@ -5964,6 +5975,7 @@ actor WorldwideScreenService {
         restartAnswerAppliedEpoch = nil
         recoveryProofRequired = false
         isRecovering = false
+        beginDesktopForConnectedPhone()
         let routingAdmission =
             admitBlackHoleInputWithinSafeOutputFence()
         let outputsAreSafe = routingAdmission.outputsAreSafe
@@ -5984,6 +5996,81 @@ actor WorldwideScreenService {
         await recoveryCoordinator?.iceStateChanged(.connected)
     }
 
+    /// Display registration can take several seconds. Keep it off the ordered peer event loop:
+    /// microphone, control, and Disconnect continue while WindowServer prepares the framebuffer.
+    private func beginDesktopForConnectedPhone() {
+        guard let phoneDesktop, featureProfile == .fullPrimary,
+              transportAllowsCapture, let peer else { return }
+        desktopHealthRevision &+= 1
+        guard desktopAcquisition == nil else { return }
+        let revision = desktopHealthRevision
+        let session = desktopSessionID
+        let acquisition = Task {
+            try Task.checkCancellation()
+            guard await peer.isTransportHealthyForCapture(), self.peer === peer,
+                  transportAllowsCapture else {
+                // A native disconnect may precede its ordered Swift event. Let recovery
+                // re-arm this operation, including a healthy event received during the await.
+                if !isStopped {
+                    desktopAcquisition = nil
+                    if desktopHealthRevision != revision { beginDesktopForConnectedPhone() }
+                }
+                return
+            }
+            try await phoneDesktop.acquire(for: session)
+        }
+        desktopAcquisition = acquisition
+        Task { [weak self] in
+            if case .failure(let error) = await acquisition.result {
+                await self?.desktopPreparationFailed(error)
+            }
+        }
+    }
+
+    private func desktopPreparationFailed(_ error: Error) async {
+        guard !isStopped else { return }
+        logger.error("Could not prepare the connected iPhone desktop: " + error.localizedDescription)
+        await stop()
+    }
+
+    private func restoreDesktopAfterNativeStop() async {
+        guard let phoneDesktop, let desktopAcquisition,
+              !hasUnconfirmedNativeCaptureStop() else { return }
+        _ = await desktopAcquisition.result
+        guard !hasUnconfirmedNativeCaptureStop() else { return }
+        if !(await phoneDesktop.release(for: desktopSessionID)) {
+            // The common display monitor observes the failed topology. Its fatal teardown
+            // drains all native sources before retrying restoration in a fresh process.
+            logger.error("Could not confirm the desktop restoration after iPhone disconnect")
+        }
+    }
+
+    /// Do not retire a framebuffer while the view-only peer still has an SCStream bound to it.
+    func stopScreenForDesktopTransition() async throws -> PhoneSessionDesktop.ResumeScreen? {
+        precondition(featureProfile == .secondaryTest)
+        guard captureSource != nil else { return nil }
+        let wasForwarding = captureForwardingAuthorization?.isValid == true
+        screenVisibilityCommandEpoch &+= 1
+        let owner = ScreenCaptureStartupOwner(
+            visibilityCommandEpoch: screenVisibilityCommandEpoch,
+            peerGeneration: peerGeneration, recoveryEpoch: recoveryProofEpoch
+        )
+        try await stopScreenCapture()
+        guard wasForwarding else { return nil }
+        return { [weak self] in await self?.resumeAfterDesktopTransition(owner) }
+    }
+
+    private func resumeAfterDesktopTransition(_ owner: ScreenCaptureStartupOwner) async {
+        guard screenCaptureStartupOwnerIsCurrent(owner), captureSource == nil,
+              transportAllowsCapture else { return }
+        do {
+            _ = try await startScreenCaptureWithDisplayModeRetries(owner: owner)
+        } catch {
+            // An acknowledged Show cannot be left frozen after its source changes.
+            if screenCaptureStartupOwnerIsCurrent(owner) { await stop() }
+        }
+    }
+
     /// Marks an initially healthy route usable and ensures system audio is live.
     @discardableResult
     private func markRecoveryHealthyIfPossible() async -> Bool {
@@ -5994,6 +6081,7 @@ actor WorldwideScreenService {
             return false
         }
         isRecovering = false
+        beginDesktopForConnectedPhone()
         let routingAdmission =
             admitBlackHoleInputWithinSafeOutputFence()
         let outputsAreSafe = routingAdmission.outputsAreSafe
@@ -8414,10 +8502,43 @@ actor WorldwideScreenService {
                 )
             }
         }
-        let displayModeRequirement = screenDisplayRequirement
+        // Give early Show requests a short registration window. Keep the normal Inactive
+        // response available inside the iPhone's control timeout if WindowServer is slow.
+        if let phoneDesktop, featureProfile == .fullPrimary {
+            let owner = ScreenCaptureStartupOwner(
+                visibilityCommandEpoch: screenVisibilityCommandEpoch,
+                peerGeneration: peerGeneration, recoveryEpoch: recoveryProofEpoch
+            )
+            try await phoneDesktop.waitForCaptureTarget(for: desktopSessionID)
+            guard !isStopped, self.peer === peer, transportAllowsCapture,
+                  await peer.isTransportHealthyForCapture(),
+                  screenCaptureStartupOwnerIsCurrent(owner), self.peer === peer,
+                  transportAllowsCapture, captureSource == nil else {
+                throw WorldwideScreenServiceError.transportUnavailable
+            }
+        }
+        let sessionTarget = try phoneDesktop?.captureTarget(
+            primary: featureProfile == .fullPrimary ? desktopSessionID : nil,
+            secondary: featureProfile == .secondaryTest ? self : nil
+        )
+        let selectedDisplayID = sessionTarget?.displayID ?? screenDisplayID
+        if let requiredDisplayID, let selectedDisplayID, requiredDisplayID != selectedDisplayID {
+            throw WorldwideScreenServiceError.transportUnavailable
+        }
+        let displayModeRequirement = sessionTarget?.requirement ?? screenDisplayRequirement
+        let sessionModeProvider: ScreenVideoSessionModeProvider?
+        if sessionTarget?.requirement != nil {
+            sessionModeProvider = { displayID, requirement in
+                try await ScreenVideoDisplayModeSubprocessResolver.resolveLive(
+                    displayID, displayRequirement: requirement
+                )
+            }
+        } else {
+            sessionModeProvider = nil
+        }
         let source = ScreenVideoCaptureSource(
-            displayID: requiredDisplayID ?? screenDisplayID,
-            displayRequirement: screenDisplayRequirement,
+            displayID: requiredDisplayID ?? selectedDisplayID,
+            displayRequirement: displayModeRequirement,
             maximumWidth: maximumWidth,
             framesPerSecond: framesPerSecond,
             consumer: sink,
@@ -8427,6 +8548,7 @@ actor WorldwideScreenService {
                     displayRequirement: displayModeRequirement
                 )
             },
+            sessionModeProvider: sessionModeProvider,
             makeStopWatchdog: makeNativeCaptureWatchdog,
             logger: logger
         )

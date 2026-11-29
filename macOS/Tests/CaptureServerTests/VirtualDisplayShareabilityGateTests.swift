@@ -1,3 +1,4 @@
+import CaptureCore
 import XCTest
 
 @testable import CaptureServer
@@ -158,6 +159,32 @@ final class VirtualDisplayShareabilityGateTests: XCTestCase {
             )
         }
         XCTAssertLessThan(startedAt.duration(to: .now), .seconds(1))
+    }
+
+    func testSessionDisplayRequiresParentShareabilityAndFreshIdentity() async throws {
+        let requirement = ScreenVideoDisplayRequirement(
+            vendorID: 0x6F73, productID: 0x1718, serialNumber: 99, requiresSoleMainDisplay: true
+        )
+        let sequence = SnapshotSequence([[], [expectedSnapshot]])
+        try await VirtualDisplayShareabilityGate.waitForSessionDisplay(
+            displayID: 42, requirement: requirement, displayIsAlive: { true },
+            shareableDisplayIDs: { sequence.next().map(\.displayID) },
+            verifiedMode: { id, supplied in
+                XCTAssertEqual(id, 42)
+                XCTAssertEqual(supplied, requirement)
+                return .init(logicalDimensions: .init(width: 540, height: 960),
+                             pixelDimensions: .init(width: 1080, height: 1920))
+            }
+        )
+        XCTAssertEqual(sequence.callCount, 2)
+
+        await XCTAssertThrowsErrorAsync(try await VirtualDisplayShareabilityGate.waitForSessionDisplay(
+            displayID: 42, requirement: requirement, displayIsAlive: { true },
+            shareableDisplayIDs: { [42] },
+            verifiedMode: { _, _ in throw ScreenVideoDisplayModeSubprocessResolverError.probeFailed(42) }
+        )) { error in
+            XCTAssertEqual(error as? ScreenVideoDisplayModeSubprocessResolverError, .probeFailed(42))
+        }
     }
 
     private let expectedSnapshot = VirtualDisplaySnapshot(

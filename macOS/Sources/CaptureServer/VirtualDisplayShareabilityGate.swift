@@ -1,3 +1,4 @@
+import CaptureCore
 import CoreGraphics
 import Foundation
 import ScreenCaptureKit
@@ -55,6 +56,40 @@ struct VirtualDisplayShareabilityGate: Sendable {
             try await Task.sleep(for: duration)
         }
     )
+
+    /// ScreenCaptureKit must publish the owner's ID in the capturing process. Core Graphics
+    /// must resolve the identity, topology and current mode through a fresh connection.
+    static func waitForSessionDisplay(
+        displayID: UInt32,
+        requirement: ScreenVideoDisplayRequirement,
+        displayIsAlive: @escaping @Sendable () -> Bool,
+        shareableDisplayIDs: @escaping @Sendable () async throws -> [UInt32] = {
+            let content = try await SCShareableContent.excludingDesktopWindows(
+                false, onScreenWindowsOnly: true
+            )
+            return content.displays.map(\.displayID)
+        },
+        verifiedMode: @escaping ScreenVideoSessionModeProvider = { id, requirement in
+            try await ScreenVideoDisplayModeSubprocessResolver.resolveLive(id, displayRequirement: requirement)
+        }
+    ) async throws {
+        let gate = Self(
+            maximumAttempts: live.maximumAttempts, retryDelay: live.retryDelay,
+            snapshotTimeout: live.snapshotTimeout,
+            snapshotProvider: {
+                guard try await shareableDisplayIDs().contains(displayID) else { return [] }
+                _ = try await verifiedMode(displayID, requirement)
+                return [VirtualDisplaySnapshot(
+                    displayID: displayID, vendorID: requirement.vendorID, productID: requirement.productID
+                )]
+            },
+            sleeper: live.sleeper
+        )
+        try await gate.waitUntilReady(
+            displayID: displayID, vendorID: requirement.vendorID, productID: requirement.productID,
+            displayIsAlive: displayIsAlive
+        )
+    }
 
     func waitUntilReady(
         displayID: UInt32,
