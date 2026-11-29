@@ -8526,6 +8526,16 @@ actor WorldwideScreenService {
             throw WorldwideScreenServiceError.transportUnavailable
         }
         let displayModeRequirement = sessionTarget?.requirement ?? screenDisplayRequirement
+        let sessionModeProvider: ScreenVideoSessionModeProvider?
+        if sessionTarget?.requirement != nil {
+            sessionModeProvider = { displayID, requirement in
+                try await ScreenVideoDisplayModeSubprocessResolver.resolveLive(
+                    displayID, displayRequirement: requirement
+                )
+            }
+        } else {
+            sessionModeProvider = nil
+        }
         let source = ScreenVideoCaptureSource(
             displayID: requiredDisplayID ?? selectedDisplayID,
             displayRequirement: displayModeRequirement,
@@ -8538,6 +8548,7 @@ actor WorldwideScreenService {
                     displayRequirement: displayModeRequirement
                 )
             },
+            sessionModeProvider: sessionModeProvider,
             makeStopWatchdog: makeNativeCaptureWatchdog,
             logger: logger
         )

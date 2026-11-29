@@ -31,6 +31,10 @@ public struct ScreenVideoDisplayModeSnapshot: Equatable, Sendable {
 public typealias ScreenVideoDisplayModeSnapshotProvider =
     @Sendable (UInt32) async throws -> ScreenVideoDisplayModeSnapshot
 
+/// Returns a mode only after verifying this exact display identity and topology in a fresh process.
+public typealias ScreenVideoSessionModeProvider =
+    @Sendable (UInt32, ScreenVideoDisplayRequirement) async throws -> ScreenVideoDisplayModeSnapshot
+
 /// Immutable identity and topology requirements for a display selected by numeric ID.
 ///
 /// WindowServer may recycle display IDs after a virtual display terminates. Callers that own a

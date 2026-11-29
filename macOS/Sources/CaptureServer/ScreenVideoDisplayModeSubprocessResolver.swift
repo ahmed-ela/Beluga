@@ -167,8 +167,8 @@ enum ScreenVideoDisplayModeProbeMode {
         _ request: ScreenVideoDisplayModeProbeRequest
     ) -> ScreenVideoDisplayModeSnapshot? {
         let displayID = request.displayID
-        guard CGDisplayIsOnline(displayID) != 0,
-              CGDisplayIsActive(displayID) != 0 else {
+        guard CGDisplayIsOnline(displayID) == 1,
+              CGDisplayIsActive(displayID) == 1 else {
             return nil
         }
         if let requirement = request.displayRequirement {
