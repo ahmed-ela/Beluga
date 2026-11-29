@@ -23,6 +23,13 @@ struct CaptureServerMain {
             fputs("error: \(error.localizedDescription)\n", stderr)
             exit(1)
         }
+        if CommandLine.arguments.dropFirst().first == PhoneSessionDesktopProbe.flag {
+            guard CommandLine.arguments.count == 2, let result = PhoneSessionDesktopProbe.inspect() else {
+                exit(75)
+            }
+            print(result)
+            exit(0)
+        }
         if let probe = ScreenVideoDisplayModeProbeMode.executionIfRequested(
             CommandLine.arguments
         ) {
@@ -38,6 +45,7 @@ struct CaptureServerMain {
             exit(probeExitStatus)
         }
         let restoredDesktopVerifier = RestoredDesktopSubprocessVerifier.live()
+        var activePhoneDesktop: PhoneSessionDesktop?
         var virtualDisplayOwner: VirtualDisplayOwner?
         var activeServiceLifetime: CaptureServiceLifetime?
         var activeVirtualDisplayLifetimeTask: Task<Void, Never>?
@@ -78,9 +86,16 @@ struct CaptureServerMain {
                 worldwideHostProcessLock = nil
             }
 
+            let usesSessionDesktop = options.virtualPhoneDisplayEnabled
+                && options.worldwideEnabled && !options.lanEnabled
             let virtualDisplayTeardownDeadline: VirtualDisplayTeardownDeadline?
             if options.virtualPhoneDisplayEnabled {
-                let deadline = VirtualDisplayTeardownDeadline {
+                let deadline = VirtualDisplayTeardownDeadline(
+                    gracePeriod: usesSessionDesktop
+                        ? VirtualDisplayTeardownBudgets.phoneSessionTerminal : VirtualDisplayTeardownBudgets.terminal,
+                    mediaServiceGracePeriod: usesSessionDesktop
+                        ? VirtualDisplayTeardownBudgets.phoneSessionMedia : VirtualDisplayTeardownBudgets.mediaService
+                ) {
                     fputs(
                         "error: adjustable display lifecycle exceeded its grace period; exiting\n",
                         stderr
@@ -131,7 +146,33 @@ struct CaptureServerMain {
             let serviceLifetime: CaptureServiceLifetime
             let virtualDisplayLifetimeTask: Task<Void, Never>?
             let virtualDisplayInvalidationEvents: AsyncStream<Void>?
-            if let teardownDeadline = virtualDisplayTeardownDeadline {
+            // Dedicated LAN capture still owns a fixed display for its listener lifetime.
+            // Only the worldwide-only host changes the desktop at a primary peer boundary.
+            let phoneDesktop: PhoneSessionDesktop?
+            if usesSessionDesktop, let deadline = virtualDisplayTeardownDeadline {
+                phoneDesktop = .live(deadline: deadline)
+            } else {
+                phoneDesktop = nil
+            }
+            activePhoneDesktop = phoneDesktop
+            if let phoneDesktop, let deadline = virtualDisplayTeardownDeadline {
+                let invalidationSignal = VirtualDisplayInvalidationSignal()
+                serviceLifetime = CaptureServiceLifetime(
+                    validityProbe: { phoneDesktop.isValid },
+                    teardownDidBegin: { deadline.arm() }
+                )
+                activeServiceLifetime = serviceLifetime
+                virtualDisplayLifetimeTask = VirtualDisplayLifetimeSupervisor.start(
+                    monitor: .live(isValid: { phoneDesktop.isValid }),
+                    onInvalidation: {
+                        deadline.arm()
+                        serviceLifetime.invalidate()
+                        invalidationSignal.signal()
+                    }
+                )
+                activeVirtualDisplayLifetimeTask = virtualDisplayLifetimeTask
+                virtualDisplayInvalidationEvents = invalidationSignal.events
+            } else if let teardownDeadline = virtualDisplayTeardownDeadline {
                 guard let configuration = try HeadlessDesktopReplacement.configurationIfNeeded()
                 else {
                     throw CaptureServerMainError.virtualDisplayRequiresHeadlessDesktop
@@ -294,7 +335,8 @@ struct CaptureServerMain {
                         options.worldwideTotalRTPBitrate
                     ),
                     remoteInputController: remoteInputController,
-                    captureLifetime: virtualDisplayOwner == nil ? nil : serviceLifetime,
+                    captureLifetime: options.virtualPhoneDisplayEnabled ? serviceLifetime : nil,
+                    phoneDesktop: phoneDesktop,
                     iPhoneMicrophoneForwardingPolicy:
                         options.iPhoneMicrophoneForwardingPolicy,
                     store: WorldwidePairingStore(
@@ -364,7 +406,7 @@ struct CaptureServerMain {
                         options.worldwideTotalRTPBitrate
                     )
                     let secondaryCaptureLifetime =
-                        virtualDisplayOwner == nil ? nil : serviceLifetime
+                        options.virtualPhoneDisplayEnabled ? serviceLifetime : nil
                     let secondaryMicrophonePolicy =
                         options.iPhoneMicrophoneForwardingPolicy
                     let configuredSecondaryControlSocketPath =
@@ -394,6 +436,7 @@ struct CaptureServerMain {
                                     allowRemoteControl: false
                                 ),
                                 captureLifetime: secondaryCaptureLifetime,
+                                phoneDesktop: phoneDesktop,
                                 iPhoneMicrophoneForwardingPolicy:
                                     secondaryMicrophonePolicy,
                                 makeServiceTeardownWatchdog: {
@@ -573,7 +616,8 @@ struct CaptureServerMain {
             }
             virtualDisplayLifetimeTask?.cancel()
             await virtualDisplayLifetimeTask?.value
-            guard virtualDisplayOwner?.close(using: { expectation in
+            guard activePhoneDesktop?.finishShutdown() != false,
+                  virtualDisplayOwner?.close(using: { expectation in
                 restoredDesktopVerifier?.verify(expectation) ?? false
             }) != false else {
                 throw CaptureServerMainError.virtualDisplayTeardownTimedOut
@@ -612,7 +656,9 @@ struct CaptureServerMain {
             if mayRemoveVirtualDisplay {
                 activeVirtualDisplayLifetimeTask?.cancel()
                 await activeVirtualDisplayLifetimeTask?.value
-                if let virtualDisplayOwner {
+                if let activePhoneDesktop {
+                    virtualDisplayRemovalIsConfirmed = activePhoneDesktop.finishShutdown()
+                } else if let virtualDisplayOwner {
                     virtualDisplayRemovalIsConfirmed = virtualDisplayOwner.close(
                         using: { expectation in
                             restoredDesktopVerifier?.verify(expectation) ?? false
@@ -666,7 +712,7 @@ struct CaptureServerMain {
             withExtendedLifetime(error) {
                 withExtendedLifetime(worldwideHostProcessLock) {
                     withExtendedLifetime(activeServiceLifetime) {
-                        withExtendedLifetime(virtualDisplayOwner) {
+                        withExtendedLifetime((virtualDisplayOwner, activePhoneDesktop)) {
                             withExtendedLifetime(activeTerminationSignalMonitor) {
                                 withExtendedLifetime(activeProcessCleanupDeadline) {
                                     exit(1)

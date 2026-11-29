@@ -199,6 +199,10 @@ enum VirtualDisplayTeardownBudgets {
     // Two LAN native attempts, one whole worldwide close, then at most two restoration probes.
     static let combinedVirtualTeardownEnvelope: Duration = .seconds(89)
     static let terminal: Duration = .seconds(105)
+    // An explicit phone disconnect may overlap the native display initializer. Joining it,
+    // draining a secondary screen, and proving desktop restoration precede another session.
+    static let phoneSessionMedia = mediaService + initialization + nativeCapture + .seconds(12)
+    static let phoneSessionTerminal = terminal + (phoneSessionMedia - mediaService)
 }
 
 /// One buffered wake-up that makes an owned-display failure observable by Main's async run loop.
