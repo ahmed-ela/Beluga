@@ -11,6 +11,51 @@ module OpenSteamerV91Cutover
     CONNECT = "Connect to Paired Mac"
     DISCONNECT = "Disconnect Remote Mac"
 
+    AUTHENTICATED = "[info] A fresh encrypted media rendezvous is ready for the paired iPhone"
+    ONLINE = "[info] Worldwide paired-device availability is online pid="
+    PAIRING_CONTINUITY = {"stablePairingAttributes" => true, "authenticatedPhysicalReconnects" => 2}.freeze
+
+    # The signed host rewrites only the viewer's replay high-water mark before
+    # sending an authenticated reconnect response. `security` returns attributes
+    # only. Preserve every byte of both attribute records except that one date.
+    def self.physical_pairing!(runner: nil)
+      viewer = nil
+      strict = PairingMetadata.observe!(runner: runner) do |account, bytes|
+        viewer = bytes if account == PairingMetadata::ACCOUNTS.last
+      end
+      timestamp = lambda do |tag|
+        lines = viewer.lines.select { |line| line.include?(%("#{tag}"<)) }
+        date = /\A    "#{tag}"<timedate>=0x([0-9A-Fa-f]{32})  "(\d{14}Z)\\000"\n\z/.match(lines.first.to_s)
+        Util.fail!("viewer pairing date metadata is malformed") unless lines.size == 1 && date &&
+          [date[1]].pack("H*") == date[2] + "\0"
+        [lines.first, date[2]]
+      end
+      created = timestamp.call("cdat").last
+      line, modified = timestamp.call("mdat")
+      Util.fail!("viewer pairing modification precedes creation") if modified < created
+      stable = [strict.fetch("attributeDigests").first, Digest::SHA256.hexdigest(viewer.sub(line, "    viewer-modification-date\n"))]
+      {strict: strict, stable: stable, modified: modified}
+    end
+
+    def self.authenticated_reconnects!(bytes, pid, nonce)
+      online = "#{ONLINE}#{pid} nonce=#{nonce}"
+      lines = bytes.lines.map(&:chomp)
+      Util.fail!("trial log belongs to another host generation") unless
+        lines.select { |line| line.start_with?(ONLINE) } == [online]
+      after = lines.drop(lines.index(online) + 1)
+      Util.fail!("trial log has an authentication outside its generation") unless lines.count(AUTHENTICATED) == after.count(AUTHENTICATED)
+      after.count(AUTHENTICATED)
+    end
+
+    def self.pairing_continuity!(before, after, authenticated:)
+      Util.fail!("stable product pairing changed during the physical trial") unless
+        before.fetch(:stable) == after.fetch(:stable) && after.fetch(:modified) >= before.fetch(:modified)
+      return true if before.fetch(:strict) == after.fetch(:strict)
+      Util.fail!("viewer modification lacks an authenticated physical reconnect") unless
+        after.fetch(:modified) > before.fetch(:modified) && authenticated.call.positive?
+      true
+    end
+
     def self.verify_cycle!(record, candidate, job, pid, nonce, client: Pins.contract.profile.fetch("trialClient"))
       Util.fail!("physical cycle source or session differs") unless record.is_a?(Hash) &&
         record["status"] == "pass" && record["test"] == "primary-device-display-cycle" &&
@@ -20,6 +65,8 @@ module OpenSteamerV91Cutover
         record["steps"].is_a?(Array) && record["steps"].map { |s| s.fetch("action") } == [CONNECT, DISCONNECT, CONNECT, DISCONNECT]
       initial = record.fetch("initial")
       initial_display = exact_display!(initial, false)
+      owners = []
+      Util.fail!("unexpected idle display owner") unless initial["display_owner_pids"] == []
       initial_routes = initial.fetch("audio_routes")
       expected_routes = Pins.fetch(:ROUTES).transform_values do |raw|
         uid = JSON.parse(raw).fetch("uid")
@@ -33,7 +80,11 @@ module OpenSteamerV91Cutover
         Util.fail!("phone UI did not confirm the requested action") unless
           step.fetch("ui_before").include?(connected ? CONNECT : DISCONNECT) &&
           step.fetch("ui_after").include?(connected ? DISCONNECT : CONNECT)
+        pids = step.fetch("display_owner_pids")
         if connected
+          Util.fail!("missing fresh connected display owner") unless pids.is_a?(Array) && pids.size == 1 &&
+            pids.first.is_a?(Integer) && pids.first.positive? && pids.first != pid && !owners.include?(pids.first)
+          owners << pids.first
           observed = display.reject { |key, _| key == "id" }
           portrait ||= observed
           Util.fail!("reconnected portrait differs") unless portrait == observed
@@ -42,11 +93,14 @@ module OpenSteamerV91Cutover
           end
         else
           Util.fail!("desktop, audio routes, or disconnect proof differed") unless
-            display.reject { |k, _| k == "id" } == initial_display.reject { |k, _| k == "id" } &&
+            pids == [] && display.reject { |k, _| k == "id" } == initial_display.reject { |k, _| k == "id" } &&
             step.fetch("audio_routes") == initial_routes && step.fetch("evidence_after_action")["media_ended"] == true
         end
       end
-      verify_screen!(record.fetch("screen_presentation"), portrait, initial_routes)
+      screen = record.fetch("screen_presentation")
+      verify_screen!(screen, portrait, initial_routes)
+      Util.fail!("screen visibility replaced the display owner") unless
+        %w[shown hidden].all? { |key| screen.fetch(key)["display_owner_pids"] == [owners.last] }
       true
     rescue KeyError, TypeError => error
       Util.fail!("physical evidence is incomplete: #{error.message}")
@@ -137,7 +191,7 @@ module OpenSteamerV91Cutover
       Util.fail!("physical receipt is for a different candidate, profile, capsule, or predecessor") unless
         r["label"].is_a?(String) && r["label"].match?(/\Aorg\.example\.opensteamer\.session-display-trial-[a-f0-9-]{36}\z/) &&
         r["trialPID"].is_a?(Integer) && r["trialPID"].positive? &&
-        r["schema"] == "beluga.session-display-reversible-trial.v3" && r["restored"] == true &&
+        r["schema"] == "beluga.session-display-reversible-trial.v4" && r["restored"] == true && r["pairingContinuity"] == PAIRING_CONTINUITY &&
         r["profileSHA256"] == profile.profile_sha && r["payloadSHA256"] == Util.sha256(File.join(capsule.root, "v91-deployment-payload-manifest.json")) &&
         r["predecessorSHA256"] == Pins.fetch(:V90_EXECUTABLE_SHA256)
       app = verify_trial_copy!(capsule, File.dirname(profile.profile_path), r.fetch("trialCopy"), r.fetch("report").fetch("path"), published: true)
@@ -151,7 +205,13 @@ module OpenSteamerV91Cutover
       length = observed["size"]
       Util.fail!("archived stdout lost the verified session prefix") unless length.is_a?(Integer) &&
         length.positive? && length <= File.size(logs.fetch("stdout").fetch("path")) && length <= 64 * 1024 * 1024 &&
-        Digest::SHA256.hexdigest(File.binread(logs.fetch("stdout").fetch("path"), length)) == observed["sha256"]
+        observed["sha256"].is_a?(String)
+      bytes = File.binread(logs.fetch("stdout").fetch("path"), 64 * 1024 * 1024 + 1)
+      Util.fail!("archived trial lacks two authenticated physical reconnects") unless
+        bytes.bytesize <= 64 * 1024 * 1024 && Digest::SHA256.hexdigest(bytes) == logs.fetch("stdout").fetch("sha256") &&
+        Digest::SHA256.hexdigest(bytes.byteslice(0,length)) == observed["sha256"] &&
+        authenticated_reconnects!(bytes.byteslice(0,length), r.fetch("trialPID"), r.fetch("trialNonce")) == 2 &&
+        authenticated_reconnects!(bytes, r.fetch("trialPID"), r.fetch("trialNonce")) == 2
       report = OpenSteamerHostSuccessor::Checks.file!(r.fetch("report"), "physical cycle", mode: 0o600)
       report_bytes = File.binread(report, 131_073)
       Util.fail!("physical report changed while reading") unless report_bytes.bytesize <= 131_072 &&
@@ -188,7 +248,6 @@ module OpenSteamerV91Cutover
         File.dirname(@restore_plist) == File.dirname(Pins.fetch(:LAUNCH_AGENT))
       verify_restore_plist!
       @original_plist_identity = file_identity(@restore_plist)
-      @saved_pairing = PairingMetadata.observe!
       original = @predecessor_runtime
       completed = false
       begin
@@ -200,13 +259,15 @@ module OpenSteamerV91Cutover
         verify_post_stop_evidence!(capsule)
         self.class.verify_trial_copy!(capsule, @parent, @trial_copy, @result_path, published: false)
         @session = verify_live_v90!(@session)
+        @physical_pairing = self.class.physical_pairing!
+        PairingMetadata.assert_same!(@pairing_metadata, @physical_pairing.fetch(:strict))
         verify_native_launch_plist!
         verify_native_logs!
         route_monitor_clean!
         # The watchdog is active before the first potentially partial launchd request.
         Thread.handle_interrupt(Interrupt => :never) { start_restoration_watchdog! }
         @may_have_stopped = true
-        write_json!("stop-intent.json", { "pid" => original.pid, "originalPlist" => @restore_plist })
+        write_json!("stop-intent.json", { "pid" => original.pid, "originalPlist" => @restore_plist, "originalPlistIdentity" => @original_plist_identity, "lockIdentity" => @lock_identity })
         command!("/bin/launchctl", "bootout", Pins.fetch(:LAUNCH_LABEL))
         wait_until!(22, "predecessor failed to release its lock and desktop") { runtime_absent? }
         route_monitor_clean!
@@ -258,6 +319,8 @@ module OpenSteamerV91Cutover
         verify_native_logs!
         route_monitor_clean!
         verify_pairing_metadata!
+        Util.fail!("trial lacks two authenticated physical reconnects") unless observed_authentications! == 2
+        @post_trial_pairing = @latest_physical_strict
         completed = true
       ensure
         Thread.handle_interrupt(Interrupt => :never) do
@@ -287,7 +350,7 @@ module OpenSteamerV91Cutover
         self.class.verify_trial_copy!(capsule, @parent, @trial_copy, @result_path, published: true)
         assert_identity!(@result_path, verified_report_identity, "verified physical cycle")
         Util.exact_file!(@result_path, verified_report_sha, "original verified physical cycle", mode: 0o600, owner: Process.euid, links: 1)
-        proof = { "schema" => "beluga.session-display-reversible-trial.v3",  "restored" => true, "trialCopy" => @trial_copy, "launchLogs" => @archived_logs,
+        proof = { "schema" => "beluga.session-display-reversible-trial.v4",  "restored" => true, "pairingContinuity" => PAIRING_CONTINUITY, "trialCopy" => @trial_copy, "launchLogs" => @archived_logs,
                   "finalSession" => { "size" => @trial_session.size, "sha256" => @trial_session.digest },
                   "profileSHA256" => Pins.contract.profile_sha, "payloadSHA256" => Util.sha256(File.join(capsule.root, "v91-deployment-payload-manifest.json")),
                   "predecessorSHA256" => Pins.fetch(:V90_EXECUTABLE_SHA256), "label" => @label, "trialPID" => @trial_pid, "trialNonce" => @trial_nonce,
@@ -462,6 +525,37 @@ module OpenSteamerV91Cutover
       pid
     end
 
+    def observed_authentications!
+      # A parent-death watchdog inherits the file identities before launch. The
+      # READY record supplies the new generation after launch, tied to that same
+      # private stdout inode and transaction-specific launch label and bundle.
+      verify_native_logs!
+      ready_path = File.join(@transaction, "trial.ready.json")
+      Util.regular_file!(ready_path, "physical readiness", mode: 0o600, owner: Process.euid, links: 1)
+      ready = JSON.parse(File.binread(ready_path, 16_385), object_class: Util::DuplicateRejectingHash)
+      pid, nonce = ready.values_at("pid", "nonce")
+      Util.fail!("reconnect readiness belongs to another trial") unless ready["label"] == @label &&
+        ready["executable"] == @candidate_executable && ready["candidateSHA256"] == @candidate_executable_sha &&
+        ready["log"] == @trial_log && ready["logIdentity"] == @native_logs.fetch("stdout") &&
+        pid.is_a?(Integer) && pid.positive? && nonce.is_a?(String) && nonce.match?(/\A[0-9a-f]{64}\z/) &&
+        (!@trial_pid || @trial_pid == pid) && (!@trial_nonce || @trial_nonce == nonce)
+      File.open(@trial_log, File::RDONLY | File::NOFOLLOW) do |io|
+        st = io.stat
+        Util.fail!("physical auth log identity differs") unless [st.dev, st.ino, st.ftype] == @native_logs.fetch("stdout") &&
+          st.size <= 64 * 1024 * 1024 && st.uid == Process.euid && (st.mode & 0o7777) == 0o600 && st.nlink == 1
+        self.class.authenticated_reconnects!(io.read(st.size), pid, nonce)
+      end
+    end
+
+    def verify_pairing_metadata!
+      return super unless @physical_pairing
+      current = self.class.physical_pairing!
+      self.class.pairing_continuity!(@physical_pairing, current, authenticated: method(:observed_authentications!))
+      @latest_physical_strict = current.fetch(:strict)
+      PairingMetadata.assert_same!(@post_trial_pairing, @latest_physical_strict) if @post_trial_pairing
+      true
+    end
+
     def restore_original!
       if present?(@job)
         state = registration!(@job)
@@ -478,15 +572,25 @@ module OpenSteamerV91Cutover
       end
       verify_restore_plist!
       verify_installed_v90_bytes!
-      if present?(Pins.fetch(:LAUNCH_LABEL))
+      production_present = present?(Pins.fetch(:LAUNCH_LABEL))
+      if production_present
         Util.fail!("unexpected replacement production registration") unless registration!(Pins.fetch(:LAUNCH_LABEL))[:path] == @restore_plist
       else
         wait_until!(35, "trial did not release host lock and desktop") { runtime_absent? }
-        command!("/bin/launchctl", "bootstrap", DOMAIN, @restore_plist)
+      end
+      # Read after the trial exits and keep restoration independent of whether
+      # the metadata can be verified. Sampling failures prevent a success receipt.
+      begin
+        post_trial_pairing = self.class.physical_pairing!.fetch(:strict)
+      ensure
+        command!("/bin/launchctl", "bootstrap", DOMAIN, @restore_plist) unless production_present
       end
       # The new generation necessarily has a different PID/nonce; rebind independently.
       original = @predecessor_runtime
       @predecessor_runtime = nil
+      Util.fail!("could not freeze end-of-trial pairing metadata") unless post_trial_pairing
+      PairingMetadata.assert_same!(@post_trial_pairing, post_trial_pairing) if @post_trial_pairing
+      @post_trial_pairing ||= post_trial_pairing
       wait_until!(95, "restored predecessor failed identity, pairing, idle, route, or desktop verification") do
         begin
           observed = capture_predecessor_runtime_snapshot!
@@ -497,7 +601,6 @@ module OpenSteamerV91Cutover
             original.assert_same!(observed) if original
           end
           verify_live_v90!(nil)
-          PairingMetadata.assert_same!(@saved_pairing, PairingMetadata.observe!)
           true
         rescue Failure
           false

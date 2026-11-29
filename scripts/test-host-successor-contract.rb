@@ -167,16 +167,16 @@ class HostSuccessorContractTest < Minitest::Test
                  "product" => 0x76697274, "serial" => 0, "logical" => [1920, 1080], "pixels" => [1920, 1080]}
     portrait = landscape.merge("id" => 2, "vendor" => 0x6f73, "product" => 0x1718, "serial" => 1,
                                "logical" => [1080, 1920], "pixels" => [1080, 1920])
-    initial = {"display" => [landscape], "audio_routes" => routes}
-    steps = [true, false, true, false].map do |connected|
+    initial = {"display" => [landscape], "audio_routes" => routes, "display_owner_pids" => []}
+    steps = [true, false, true, false].map.with_index do |connected, index|
       before, after = connected ? [trial::CONNECT, trial::DISCONNECT] : [trial::DISCONNECT, trial::CONNECT]
       {"action" => before, "ui_before" => [before], "ui_after" => [after], "audio_routes" => routes,
-       "display" => [connected ? portrait : landscape],
+       "display" => [connected ? portrait : landscape], "display_owner_pids" => connected ? [200 + index] : [],
        "evidence_after_action" => %w[primary_media peer_connected ice_connected control_open media_ended].to_h { |key| [key, true] }}
     end
     counters = [1, 3].map { |n| %w[seq decoded presented contentChanges].to_h { |k| [k, n] }.merge("screenRequestID" => 1) }
     colors = [[255, 0, 0], [0, 255, 0], [0, 0, 255]].map { |rgb| {"mean_rgb" => rgb, "saturated_fraction" => 0.9} }
-    shown = {"display" => [portrait], "audio_routes" => routes}
+    shown = {"display" => [portrait], "audio_routes" => routes, "display_owner_pids" => [202]}
     presentation = {"show_request" => 1, "hide_request" => 2, "host_diagnostics" => counters, "device_center_samples" => colors,
                     "shown" => shown, "hidden" => shown}
     %w[capture_started capture_stopped challenge_advanced connected_after_hide].each { |flag| presentation[flag] = true }
@@ -186,7 +186,8 @@ class HostSuccessorContractTest < Minitest::Test
     Engine::Pins.stub(:fetch, session_routes) do
       assert trial.verify_cycle!(record, executable_sha, "test", 123, "f" * 64, client: trial_client)
       [->(r) { r["host_pid"] += 1 }, ->(r) { r["host_nonce"] = "c" * 64 }, ->(r) { r["iphone_udid"] = "other" }, ->(r) { r["host_sha256"] = "2" * 64 },
-       ->(r) { r["steps"].pop }, ->(r) { r["steps"][2]["evidence_after_action"]["control_open"] = false },
+       ->(r) { r["steps"].pop }, ->(r) { r["steps"][2]["display_owner_pids"] = [200] },
+       ->(r) { r["initial"]["display_owner_pids"] = [234] }, ->(r) { r["screen_presentation"]["hidden"]["display_owner_pids"] = [199] }, ->(r) { r["steps"][2]["evidence_after_action"]["control_open"] = false },
        ->(r) { r["steps"][3]["display"][0]["product"] = 0x1718 }, ->(r) { r["initial"]["audio_routes"]["input"]["uid_hash"] = "f" * 64 },
        ->(r) { r["steps"][1]["display"][0]["pixels"] = [1080, 1920] }, ->(r) { r["screen_presentation"]["capture_stopped"] = false },
        ->(r) { r["screen_presentation"]["host_diagnostics"][1]["decoded"] = 1 },
@@ -196,6 +197,42 @@ class HostSuccessorContractTest < Minitest::Test
         assert_raises(Engine::Failure) { trial.verify_cycle!(copy, executable_sha, "test", 123, "f" * 64, client: trial_client) }
       end
     end
+  end
+
+  def test_physical_pairing_allows_only_authenticated_viewer_modification
+    trial = Engine::SessionDisplayPhysicalTrial
+    success = Struct.new(:success?).new(true)
+    date = lambda { |k,d| %(    "#{k}"<timedate>=0x#{(d + "\0").unpack1("H*")}  "#{d}\\000"\n) }
+    first = "20260801120000Z"
+    last = "20261129120000Z"
+    baseline = date.call("cdat",first) + date.call("mdat",first) + %(    "acct"<blob>="item"\n)
+    observe = lambda do |viewer,host = "host-record"|
+      trial.physical_pairing!(runner: lambda do |args|
+        assert_equal ["find-generic-password", "-s", Engine::PairingMetadata::SERVICE, "-a"], args[0...-1]
+        [args.last == Engine::PairingMetadata::ACCOUNTS.last ? viewer : host, "", success]
+      end)
+    end
+    old = observe.call(baseline)
+    new_record = baseline.sub(date.call("mdat",first)) { date.call("mdat",last) }
+    fresh = observe.call(new_record)
+    assert trial.pairing_continuity!(old, old, authenticated: -> { raise })
+    assert trial.pairing_continuity!(old, fresh, authenticated: -> { 1 })
+    rejects(/lacks an authenticated/) { trial.pairing_continuity!(old, fresh, authenticated: -> { 0 }) }
+    [observe.call(new_record, "changed-host"), observe.call(new_record.sub('="item"','="other"')),
+     observe.call(new_record.sub(date.call("cdat",first)) { date.call("cdat",last) })].each do |tampered|
+      rejects(/stable product pairing changed/) { trial.pairing_continuity!(old, tampered, authenticated: -> { 2 }) }
+    end
+    rejects(/stable product pairing changed/) { trial.pairing_continuity!(fresh, old, authenticated: -> { 2 }) }
+    [new_record + date.call("mdat",last), new_record.sub("0x", "0x11"), new_record.sub(last, first), "missing dates"].each do |invalid|
+      rejects(/metadata is malformed/) { observe.call(invalid) }
+    end
+    nonce = "f" * 64
+    online = "#{trial::ONLINE}7 nonce=#{nonce}\n"
+    event = trial::AUTHENTICATED + "\n"
+    assert_equal 2, trial.authenticated_reconnects!(online + event * 2, 7, nonce)
+    rejects(/outside its generation/) { trial.authenticated_reconnects!(event + online, 7, nonce) }
+    rejects(/another host generation/) { trial.authenticated_reconnects!(online + online + event, 7, nonce) }
+    rejects(/another host generation/) { trial.authenticated_reconnects!(online + event, 8, nonce) }
   end
 
   def test_physical_copy_is_bound_to_unique_transaction_report_manifest_and_file_inodes

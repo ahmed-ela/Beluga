@@ -1472,6 +1472,7 @@ module OpenSteamerV91Cutover
         Util.fail!("product pairing metadata lookup #{index + 1} failed") unless
           status.success? && !stdout.empty? && stderr.empty?
         Util.fail!("product pairing metadata is unexpectedly unbounded") unless stdout.bytesize <= 16_384
+        yield(account, stdout.b) if block_given?
         Digest::SHA256.hexdigest(stdout.b)
       end
       { "schema" => "opensteamer.pairing-metadata-proof.v1", "count" => 2,
