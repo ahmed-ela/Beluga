@@ -6035,8 +6035,9 @@ actor WorldwideScreenService {
 
     private func restoreDesktopAfterNativeStop() async {
         guard let phoneDesktop, let desktopAcquisition,
-              captureSource == nil, audioSource == nil else { return }
+              !hasUnconfirmedNativeCaptureStop() else { return }
         _ = await desktopAcquisition.result
+        guard !hasUnconfirmedNativeCaptureStop() else { return }
         if !(await phoneDesktop.release(for: desktopSessionID)) {
             // The common display monitor observes the failed topology. Its fatal teardown
             // drains all native sources before retrying restoration in a fresh process.

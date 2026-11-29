@@ -199,7 +199,8 @@ struct CaptureServerMain {
                 let invalidationSignal = VirtualDisplayInvalidationSignal()
                 serviceLifetime = CaptureServiceLifetime(
                     validityProbe: { phoneDesktop.isValid },
-                    teardownDidBegin: { deadline.arm() }
+                    teardownDidBegin: { deadline.arm() },
+                    additionalMedia: additionalMedia
                 )
                 activeServiceLifetime = serviceLifetime
                 virtualDisplayLifetimeTask = VirtualDisplayLifetimeSupervisor.start(
