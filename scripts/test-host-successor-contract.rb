@@ -255,6 +255,40 @@ class HostSuccessorContractTest < Minitest::Test
     assert File.file?(File.join(@root, "baseline-manifest"))
   end
 
+  def test_native_launch_logs_are_exclusive_and_archived_from_the_verified_descriptors
+    trial = Engine::SessionDisplayPhysicalTrial.new
+    trial.instance_variable_set(:@transaction, @root)
+    plist = {"Label" => "fixture", "ProgramArguments" => ["/usr/bin/true"]}
+    trial.send(:stage_launch_job!, plist)
+    dir = trial.instance_variable_get(:@launch_directory)
+    stdout = plist.fetch("StandardOutPath")
+    stderr = plist.fetch("StandardErrorPath")
+    assert_equal [File.join(dir, "trial.stdout"), File.join(dir, "trial.stderr")], [stdout, stderr]
+    assert_equal [0o600, 0o600], [stdout, stderr].map { |path| File.stat(path).mode & 0o777 }
+    File.write(stdout, "observed")
+    File.write(stderr, "stderr")
+    trial.instance_variable_set(:@trial_session, Struct.new(:size,:digest).new(8,Digest::SHA256.hexdigest("observed")))
+    File.rename(stdout, stdout + ".original")
+    File.write(stdout, "observed")
+    File.chmod(0o600, stdout)
+    rejects(/identity changed/) { trial.send(:archive_native_logs!) }
+    File.unlink(stdout)
+    File.rename(stdout + ".original", stdout)
+    File.write(stdout, "modified")
+    rejects(/changed before archiving/) { trial.send(:archive_native_logs!) }
+    File.write(stdout, "observed after termination")
+    File.write(File.join(@root, "trial.stdout"), "unrelated")
+    File.chmod(0o600, File.join(@root, "trial.stdout"))
+    rejects(/digest mismatch/) { trial.send(:remove_native_launch_plist!) }
+    assert File.exist?(stdout)
+    File.unlink(File.join(@root, "trial.stdout"))
+    trial.send(:archive_native_logs!)
+    trial.send(:remove_native_launch_plist!)
+    refute File.exist?(dir)
+    assert_equal "observed after termination", File.read(File.join(@root, "trial.stdout"))
+    assert_equal "stderr", File.read(File.join(@root, "trial.stderr"))
+  end
+
   def test_trial_watchdog_restores_on_parent_exit_and_releases_only_its_own_lock
     lock = File.join(@root, "trial.lock")
     Dir.mkdir(lock, 0o700)

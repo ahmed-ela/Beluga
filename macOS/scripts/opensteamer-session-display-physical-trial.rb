@@ -137,10 +137,21 @@ module OpenSteamerV91Cutover
       Util.fail!("physical receipt is for a different candidate, profile, capsule, or predecessor") unless
         r["label"].is_a?(String) && r["label"].match?(/\Aorg\.example\.opensteamer\.session-display-trial-[a-f0-9-]{36}\z/) &&
         r["trialPID"].is_a?(Integer) && r["trialPID"].positive? &&
-        r["schema"] == "beluga.session-display-reversible-trial.v2" && r["restored"] == true &&
+        r["schema"] == "beluga.session-display-reversible-trial.v3" && r["restored"] == true &&
         r["profileSHA256"] == profile.profile_sha && r["payloadSHA256"] == Util.sha256(File.join(capsule.root, "v91-deployment-payload-manifest.json")) &&
         r["predecessorSHA256"] == Pins.fetch(:V90_EXECUTABLE_SHA256)
       app = verify_trial_copy!(capsule, File.dirname(profile.profile_path), r.fetch("trialCopy"), r.fetch("report").fetch("path"), published: true)
+      logs = r.fetch("launchLogs")
+      Util.fail!("trial output archives are incomplete") unless logs.keys.sort == %w[stderr stdout]
+      logs.each do |stream, descriptor|
+        Util.fail!("trial output archive path differs") unless descriptor["path"] == File.join(r.fetch("trialCopy").fetch("transaction"), "trial.#{stream}")
+        OpenSteamerHostSuccessor::Checks.file!(descriptor, "archived launch #{stream}", mode: 0o600)
+      end
+      observed = r.fetch("finalSession")
+      length = observed["size"]
+      Util.fail!("archived stdout lost the verified session prefix") unless length.is_a?(Integer) &&
+        length.positive? && length <= File.size(logs.fetch("stdout").fetch("path")) && length <= 64 * 1024 * 1024 &&
+        Digest::SHA256.hexdigest(File.binread(logs.fetch("stdout").fetch("path"), length)) == observed["sha256"]
       report = OpenSteamerHostSuccessor::Checks.file!(r.fetch("report"), "physical cycle", mode: 0o600)
       report_bytes = File.binread(report, 131_073)
       Util.fail!("physical report changed while reading") unless report_bytes.bytesize <= 131_072 &&
@@ -163,7 +174,6 @@ module OpenSteamerV91Cutover
       stage_post_stop_evidence!(capsule)
       @label = "org.example.opensteamer.session-display-trial-#{SecureRandom.uuid.downcase}"
       @job = "#{DOMAIN}/#{@label}"
-      @trial_log = File.join(@transaction, "trial.stdout")
       @result_path = File.join(@transaction, "phone-cycle.json")
       @candidate_app = File.join(@transaction, Pins.candidate_basename)
       @candidate_executable = File.join(@candidate_app, "Contents/MacOS/CaptureServer")
@@ -191,6 +201,7 @@ module OpenSteamerV91Cutover
         self.class.verify_trial_copy!(capsule, @parent, @trial_copy, @result_path, published: false)
         @session = verify_live_v90!(@session)
         verify_native_launch_plist!
+        verify_native_logs!
         route_monitor_clean!
         # The watchdog is active before the first potentially partial launchd request.
         Thread.handle_interrupt(Interrupt => :never) { start_restoration_watchdog! }
@@ -200,6 +211,7 @@ module OpenSteamerV91Cutover
         wait_until!(22, "predecessor failed to release its lock and desktop") { runtime_absent? }
         route_monitor_clean!
         verify_native_launch_plist!
+        verify_native_logs!
         command!("/bin/launchctl", "bootstrap", DOMAIN, @trial_plist)
         verify_native_launch_plist!
         wait_until!(95, "trial candidate did not become available with a landscape desktop") do
@@ -213,7 +225,9 @@ module OpenSteamerV91Cutover
           end
         end
         route_monitor_clean!
-        ready = { "pid" => @trial_pid, "label" => @label, "executable" => @candidate_executable, "log" => @trial_log,
+        ready = { "logDirectory" => @launch_directory, "logDirectoryIdentity" => @launch_directory_identity,
+                  "logIdentity" => @native_logs.fetch("stdout"), "errorLog" => File.join(@launch_directory, "trial.stderr"),
+                  "errorLogIdentity" => @native_logs.fetch("stderr"), "pid" => @trial_pid, "label" => @label, "executable" => @candidate_executable, "log" => @trial_log,
                   "candidateSHA256" => @candidate_executable_sha, "nonce" => @trial_nonce, "result" => @result_path }
         write_json!("trial.ready.json", ready)
         puts "physical_trial_ready=#{File.join(@transaction, 'trial.ready.json')}"
@@ -238,9 +252,10 @@ module OpenSteamerV91Cutover
           false
         end
         Util.fail!("trial host generation changed") unless trial_identity! == @trial_pid && strict_lock_record.fetch(:nonce) == @trial_nonce
-        SessionFence.observe!(@trial_log, @trial_pid, @trial_nonce)
+        @trial_session = SessionFence.observe!(@trial_log, @trial_pid, @trial_nonce)
         probe_headless_display!
         verify_native_launch_plist!
+        verify_native_logs!
         route_monitor_clean!
         verify_pairing_metadata!
         completed = true
@@ -272,7 +287,8 @@ module OpenSteamerV91Cutover
         self.class.verify_trial_copy!(capsule, @parent, @trial_copy, @result_path, published: true)
         assert_identity!(@result_path, verified_report_identity, "verified physical cycle")
         Util.exact_file!(@result_path, verified_report_sha, "original verified physical cycle", mode: 0o600, owner: Process.euid, links: 1)
-        proof = { "schema" => "beluga.session-display-reversible-trial.v2", "restored" => true, "trialCopy" => @trial_copy,
+        proof = { "schema" => "beluga.session-display-reversible-trial.v3",  "restored" => true, "trialCopy" => @trial_copy, "launchLogs" => @archived_logs,
+                  "finalSession" => { "size" => @trial_session.size, "sha256" => @trial_session.digest },
                   "profileSHA256" => Pins.contract.profile_sha, "payloadSHA256" => Util.sha256(File.join(capsule.root, "v91-deployment-payload-manifest.json")),
                   "predecessorSHA256" => Pins.fetch(:V90_EXECUTABLE_SHA256), "label" => @label, "trialPID" => @trial_pid, "trialNonce" => @trial_nonce,
                   "report" => { "path" => @result_path, "sha256" => verified_report_sha } }
@@ -294,7 +310,9 @@ module OpenSteamerV91Cutover
       Util.fail!("ambiguous launchd pathname") unless paths.length == 1
       pids = text.scan(/^\s*pid = ([1-9][0-9]*)\s*$/).flatten.map(&:to_i)
       Util.fail!("ambiguous launchd PID") if pids.length > 1
-      {path: paths.first, pid: pids.first}
+      {path: paths.first, pid: pids.first,
+       stdout: text.scan(/^\s*stdout path = (\/[^\n]+)$/).flatten,
+       stderr: text.scan(/^\s*stderr path = (\/[^\n]+)$/).flatten}
     end
 
     def present?(job)
@@ -314,10 +332,19 @@ module OpenSteamerV91Cutover
       parsed["Label"] = @label
       parsed.fetch("ProgramArguments")[0] = @candidate_executable
       parsed["KeepAlive"] = false
-      err = File.join(@transaction, "trial.stderr")
-      parsed["StandardOutPath"] = @trial_log
-      parsed["StandardErrorPath"] = err
-      [err, @trial_log].each { |f| write_durable(f, "", 0o600, exclusive: true) }
+      stage_launch_job!(parsed)
+    end
+
+    def stage_launch_job!(parsed)
+      create_native_launch_directory!
+      @native_logs = {}
+      {"stdout" => "StandardOutPath", "stderr" => "StandardErrorPath"}.each do |stream, key|
+        path = File.join(@launch_directory, "trial.#{stream}")
+        write_durable(path, "", 0o600, exclusive: true) { |id| @native_logs[stream] = id }
+        parsed[key] = path
+      end
+      @trial_log = parsed.fetch("StandardOutPath")
+      verify_native_logs!
       plist = Util.capture!("/usr/bin/plutil", "-convert", "xml1", "-o", "-", "-", stdin_data: JSON.generate(parsed))
       stage_native_launch_plist!(plist)
     end
@@ -338,11 +365,15 @@ module OpenSteamerV91Cutover
       dir
     end
 
-    def stage_native_launch_plist!(bytes)
+    def create_native_launch_directory!
       @launch_parent = native_launch_parent!
       @launch_parent_identity = file_identity(@launch_parent)
       @launch_directory = File.join(@launch_parent, "beluga-trial-launch-#{SecureRandom.uuid}")
       create_owned_directory!(@launch_directory, 0o700, "private native launch directory") { |id| @launch_directory_identity = id }
+    end
+
+    def stage_native_launch_plist!(bytes)
+      create_native_launch_directory! unless @launch_directory_identity
       @trial_plist = File.join(@launch_directory, "candidate.plist")
       @trial_plist_sha = Digest::SHA256.hexdigest(bytes)
       write_durable(@trial_plist, bytes, 0o600, exclusive: true) { |id| @trial_plist_identity = id }
@@ -366,9 +397,53 @@ module OpenSteamerV91Cutover
       true
     end
 
+    def verify_native_logs!
+      verify_native_launch_directory!
+      @native_logs.each do |stream, identity|
+        path = File.join(@launch_directory, "trial.#{stream}")
+        Util.regular_file!(path, "trial #{stream}", mode: 0o600, owner: Process.euid, links: 1)
+        assert_identity!(path, identity, "trial #{stream}")
+      end
+    end
+
+    # Called only after the trial job is absent (or never launched). Keep the
+    # native files when a failed archive may contain the only intact evidence.
+    def archive_native_logs!
+      verify_native_logs!
+      @archived_logs = {}
+      @native_logs.each do |stream, identity|
+        path = File.join(@launch_directory, "trial.#{stream}")
+        bytes = File.open(path, File::RDONLY | File::NOFOLLOW) do |io|
+          before = io.stat
+          Util.fail!("native trial log changed on open") unless
+            [before.dev, before.ino, before.ftype] == identity && before.uid == Process.euid &&
+            (before.mode & 0o7777) == 0o600 && before.nlink == 1 && before.size <= 64 * 1024 * 1024
+          data = io.read(before.size)
+          after = io.stat
+          Util.fail!("native trial log changed during archive") unless data.bytesize == before.size &&
+            [after.size, after.mtime, after.ctime] == [before.size, before.mtime, before.ctime]
+          data
+        end
+        if stream == "stdout" && @trial_session
+          Util.fail!("final verified stdout changed before archiving") unless bytes.bytesize >= @trial_session.size &&
+            Digest::SHA256.hexdigest(bytes.byteslice(0, @trial_session.size)) == @trial_session.digest
+        end
+        destination = File.join(@transaction, "trial.#{stream}")
+        digest = Digest::SHA256.hexdigest(bytes)
+        write_durable(destination, bytes, 0o600, exclusive: true) unless path_present?(destination)
+        Util.exact_file!(destination, digest, "archived trial #{stream}", mode: 0o600, owner: Process.euid, links: 1)
+        @archived_logs[stream] = {"path" => destination, "sha256" => digest}
+      end
+      verify_native_logs!
+    end
+
     def remove_native_launch_plist!
       return unless @launch_directory_identity
       verify_native_launch_directory!
+      if @native_logs
+        archive_native_logs!
+        @native_logs.each { |stream, id| unlink_exact!(File.join(@launch_directory, "trial.#{stream}"), id) }
+      end
       if @trial_plist_identity
         verify_native_launch_plist!
         unlink_exact!(@trial_plist, @trial_plist_identity)
@@ -378,7 +453,9 @@ module OpenSteamerV91Cutover
 
     def trial_identity!
       state = registration!(@job)
-      Util.fail!("trial launch registration differs") unless state[:path] == @trial_plist && state[:pid]
+      verify_native_logs!
+      Util.fail!("trial launch registration differs") unless state[:path] == @trial_plist && state[:pid] &&
+        state[:stdout] == [@trial_log] && state[:stderr] == [File.join(@launch_directory, "trial.stderr")]
       pid = state.fetch(:pid)
       Util.fail!("trial generation lock differs") unless strict_lock_record.fetch(:pid) == pid
       verify_dynamic_process!(pid, expected_cdhash: @candidate_cdhash, app: @candidate_app)
