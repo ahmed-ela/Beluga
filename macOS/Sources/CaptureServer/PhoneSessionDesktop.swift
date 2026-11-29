@@ -48,35 +48,38 @@ final class PhoneSessionDesktop: @unchecked Sendable {
             guard let configuration = try PhoneSessionDesktopProbe.configuration() else {
                 return nil
             }
-            let watchdog = deadline.makeInitializationWatchdog()
-            defer { watchdog.cancel() }
-            let verify: @Sendable (RestoredDesktopExpectation) -> Bool = { expectation in
-                RestoredDesktopSubprocessVerifier.live()?.verify(expectation) == true
+            guard let executable = Bundle.main.executableURL else {
+                throw ScreenVideoDisplayModeSubprocessResolverError.executableUnavailable
             }
-            let display: VirtualDisplayOwner
+            let display = PhoneSessionDisplayOwnerProcess(
+                executableURL: executable, arguments: PhoneSessionDisplayOwnerProcess.arguments(for: configuration)
+            )
+            let restore: @Sendable () -> Bool = {
+                guard display.stop() else { return false }
+                return RestoredDesktopSubprocessVerifier.live()?.verify(.init(afterRetiring: configuration)) == true
+            }
+            let displayID: UInt32
             do {
-                display = try VirtualDisplayOwner(configuration: configuration)
+                let watchdog = deadline.makeInitializationWatchdog()
+                defer { watchdog.cancel() }
+                displayID = try display.start(configuration: configuration)
             } catch {
-                guard verify(.init(afterRetiring: configuration)) else {
-                    throw UnconfirmedCreation {
-                        verify(.init(afterRetiring: configuration))
-                    }
-                }
+                guard restore() else { throw UnconfirmedCreation(verifyRestoration: restore) }
                 throw error
             }
+            let requirement = ScreenVideoDisplayRequirement(
+                vendorID: configuration.vendorID, productID: configuration.productID,
+                serialNumber: configuration.serialNumber, requiresSoleMainDisplay: true
+            )
             return Ownership(
-                target: Target(displayID: display.displayID, requirement: .init(
-                    vendorID: configuration.vendorID, productID: configuration.productID,
-                    serialNumber: configuration.serialNumber, requiresSoleMainDisplay: true
-                )),
+                target: Target(displayID: displayID, requirement: requirement),
                 isAlive: { display.isAlive },
                 waitUntilShareable: {
-                    try await VirtualDisplayShareabilityGate.live.waitUntilReady(
-                        displayID: display.displayID, vendorID: configuration.vendorID,
-                        productID: configuration.productID, displayIsAlive: { display.isAlive }
+                    try await VirtualDisplayShareabilityGate.waitForSessionDisplay(
+                        displayID: displayID, requirement: requirement, displayIsAlive: { display.isAlive }
                     )
                 },
-                restore: { display.close(using: verify) }
+                restore: restore
             )
         }
     }

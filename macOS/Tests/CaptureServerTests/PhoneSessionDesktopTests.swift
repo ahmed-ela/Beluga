@@ -1,3 +1,4 @@
+import VirtualDisplayCore
 import XCTest
 @testable import CaptureServer
 
@@ -64,6 +65,49 @@ final class PhoneSessionDesktopTests: XCTestCase {
         let configuration = try XCTUnwrap(PhoneSessionDesktopProbe.configuration(from: output))
         XCTAssertEqual(configuration.requiredResolvedModes.first?.pixelHeight, 1920)
         XCTAssertEqual(configuration.restoredDesktopMode?.pixelWidth, 1920)
+    }
+
+    func testEachSessionKeepsItsOwnProcessUntilDisconnect() throws {
+        let configuration = try headlessConfiguration()
+        let record = "beluga-session-display-v1 $$ \(configuration.vendorID) \(configuration.productID) \(configuration.serialNumber)"
+        func connect() throws -> (PhoneSessionDisplayOwnerProcess, UInt32) {
+            let owner = PhoneSessionDisplayOwnerProcess(
+                executableURL: URL(fileURLWithPath: "/bin/sh"),
+                arguments: ["-c", "echo \"\(record)\"; read -r lifetime"]
+            )
+            return (owner, try owner.start(configuration: configuration, timeout: 2))
+        }
+
+        let (first, firstID) = try connect()
+        defer { _ = first.stop() }
+        XCTAssertTrue(first.isAlive)
+        XCTAssertTrue(first.stop())
+        XCTAssertFalse(first.isAlive)
+        let (reconnected, nextID) = try connect()
+        defer { _ = reconnected.stop() }
+        XCTAssertNotEqual(firstID, nextID)
+        XCTAssertTrue(reconnected.isAlive)
+        XCTAssertTrue(reconnected.stop())
+        XCTAssertFalse(reconnected.isAlive)
+    }
+
+    func testRejectsWrongDisplayIdentityAndReapsSilentOrFailedOwner() throws {
+        let configuration = try headlessConfiguration()
+        for script in ["echo 'beluga-session-display-v1 10 1 2 3'; read -r lifetime",
+                       "read -r lifetime", "exit 75"] {
+            let owner = PhoneSessionDisplayOwnerProcess(
+                executableURL: URL(fileURLWithPath: "/bin/sh"), arguments: ["-c", script]
+            )
+            defer { _ = owner.stop() }
+            XCTAssertThrowsError(try owner.start(configuration: configuration, timeout: 0.3))
+            XCTAssertTrue(owner.stop())
+            XCTAssertFalse(owner.isAlive)
+        }
+    }
+
+    private func headlessConfiguration() throws -> VirtualDisplayConfiguration {
+        let output = "headless " + String(0x756E6B6E) + " " + String(0x76697274) + " 1920 1080 1920 1080"
+        return try XCTUnwrap(PhoneSessionDesktopProbe.configuration(from: output))
     }
 
     func testPhysicalMonitorKeepsItsOwnDesktop() async throws {

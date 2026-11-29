@@ -23,6 +23,9 @@ struct CaptureServerMain {
             fputs("error: \(error.localizedDescription)\n", stderr)
             exit(1)
         }
+        if CommandLine.arguments.dropFirst().first == PhoneSessionDisplayOwnerProcess.flag {
+            exit(PhoneSessionDisplayOwnerProcess.run(CommandLine.arguments))
+        }
         if CommandLine.arguments.dropFirst().first == PhoneSessionDesktopProbe.flag {
             guard CommandLine.arguments.count == 2, let result = PhoneSessionDesktopProbe.inspect() else {
                 exit(75)
