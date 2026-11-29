@@ -44,6 +44,7 @@ actor WorldwideHostCoordinator {
 
     private let endpoint: URL
     private let forceRelay: Bool
+    private let phoneDesktop: PhoneSessionDesktop?
     private let screenDisplayID: UInt32?
     private let screenDisplayRequirement: ScreenVideoDisplayRequirement?
     private let systemAudioDisplayID: UInt32?
@@ -138,6 +139,7 @@ actor WorldwideHostCoordinator {
         maximumVideoBitrate: Int,
         remoteInputController: MacRemoteInputController,
         captureLifetime: CaptureServiceLifetime? = nil,
+        phoneDesktop: PhoneSessionDesktop? = nil,
         iPhoneMicrophoneForwardingPolicy:
             WorldwideIPhoneMicrophoneForwardingPolicy = .enabled,
         store: WorldwidePairingStore,
@@ -191,6 +193,7 @@ actor WorldwideHostCoordinator {
         self.framesPerSecond = framesPerSecond
         self.maximumVideoBitrate = maximumVideoBitrate
         self.remoteInputController = remoteInputController
+        self.phoneDesktop = phoneDesktop
         self.captureLifetime = captureLifetime
         self.iPhoneMicrophoneForwardingPolicy =
             iPhoneMicrophoneForwardingPolicy
@@ -1090,6 +1093,7 @@ actor WorldwideHostCoordinator {
                 featureProfile: .fullPrimary,
                 remoteInputController: remoteInputController,
                 captureLifetime: captureLifetime,
+                phoneDesktop: phoneDesktop,
                 iPhoneMicrophoneForwardingPolicy:
                     iPhoneMicrophoneForwardingPolicy,
                 makeServiceTeardownWatchdog: makeMediaServiceTeardownWatchdog,

@@ -262,7 +262,7 @@ public enum HeadlessDesktopReplacement {
         )
     }
 
-    static func makeConfiguration(
+    package static func makeConfiguration(
         vendorID: UInt32,
         productID: UInt32,
         logicalWidth: Int,
