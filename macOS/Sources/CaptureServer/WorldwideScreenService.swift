@@ -862,6 +862,7 @@ actor WorldwideScreenService {
     private let phoneDesktop: PhoneSessionDesktop?
     private let desktopSessionID = UUID()
     private var desktopAcquisition: Task<Void, Error>?
+    private var desktopHealthRevision: UInt64 = 0
     private let screenDisplayID: UInt32?
     private let screenDisplayRequirement: ScreenVideoDisplayRequirement?
     private let systemAudioDisplayID: UInt32?
@@ -5348,13 +5349,23 @@ actor WorldwideScreenService {
     /// Display registration can take several seconds. Keep it off the ordered peer event loop:
     /// microphone, control, and Disconnect continue while WindowServer prepares the framebuffer.
     private func beginDesktopForConnectedPhone() {
-        guard let phoneDesktop, featureProfile == .fullPrimary, desktopAcquisition == nil,
+        guard let phoneDesktop, featureProfile == .fullPrimary,
               transportAllowsCapture, let peer else { return }
+        desktopHealthRevision &+= 1
+        guard desktopAcquisition == nil else { return }
+        let revision = desktopHealthRevision
         let session = desktopSessionID
         let acquisition = Task {
             try Task.checkCancellation()
-            guard await peer.isTransportHealthyForCapture() else {
-                throw WorldwideScreenServiceError.transportUnavailable
+            guard await peer.isTransportHealthyForCapture(), self.peer === peer,
+                  transportAllowsCapture else {
+                // A native disconnect may precede its ordered Swift event. Let recovery
+                // re-arm this operation, including a healthy event received during the await.
+                if !isStopped {
+                    desktopAcquisition = nil
+                    if desktopHealthRevision != revision { beginDesktopForConnectedPhone() }
+                }
+                return
             }
             try await phoneDesktop.acquire(for: session)
         }
