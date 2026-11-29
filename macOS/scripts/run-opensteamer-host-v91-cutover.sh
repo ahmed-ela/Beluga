@@ -17,7 +17,7 @@ readonly ASSEMBLER_BASENAME='assemble-v91-sealed-host-oracle-capsule.sh'
 readonly PREPARER_BASENAME='prepare-v91-sealed-host-oracle-handoff.sh'
 readonly READINESS_BASENAME='verify-v91-secondary-viewer-readiness.sh'
 readonly V90_BUNDLE_VERIFIER_BASENAME='verify-mac-host-bundle.sh'
-readonly CONTROLLER_SHA256='d390402ae8a7f824ec9e98c46dc09458dc860818e39d773c3cc16aba1c914a74'
+readonly CONTROLLER_SHA256='3e86683a90184bc1928a951d740891b1aaacc2791eccb66e8650abe08d8e30f6'
 readonly MONITOR_SHA256='b7ffc3c939ff2b19d1f85305335b3363555a967a76b38b034db377209f88bf86'
 readonly V90_BUNDLE_VERIFIER_SHA256='02a348a88d25b76ab95d45620d823339212bb53ee0f39bfb3a52f04240d3d745'
 readonly RUBY='/usr/bin/ruby'
@@ -33,7 +33,8 @@ readonly MACOS_SDK_SETTINGS_SHA256='f8d005f09381389167f9e0aeaa169bc9e7dff162ef22
 readonly APPROVED_PREDECESSOR_REFERENCE_SHA256='553892526e1f9de1e6d67b5556b3c2c008d9b48bbd553eb799c2260ee184ac66'
 readonly LAUNCHER_ATTESTATION='opensteamer-v91-pinned-launcher-v1'
 readonly SUCCESSOR_INPUTS_SHA256='22dd757c4465118b2129275134ac136b4a0e8869190d5f90892e4dfe81cc39e0'
-readonly SUCCESSOR_CONTRACT_SHA256='a5ee8c492257f4869bbc48ad8f30d06f13ac2c59faaf7e982a33eaaaa8a76bfb'
+readonly SUCCESSOR_CONTRACT_SHA256='c5ad477e65940f7c060b7d0eb2ec185855ebc51a90a02238165323e60b2d3dd1'
+readonly SESSION_DISPLAY_TRIAL_SHA256='c230f0bfd166a12539c59afe4ba18c6eaba459faa7c8596370204033cfb6d877'
 readonly SUCCESSOR_IMPORTER_SHA256='bb7d70ad42388627d7680dc85a06136c3cd32f420da27bf120cad28a95556e3c'
 
 fail() {
@@ -135,13 +136,14 @@ verify_clean_remote_tooling() {
         "macOS/scripts/${READINESS_BASENAME}" \
         "macOS/scripts/${V90_BUNDLE_VERIFIER_BASENAME}" \
         "macOS/scripts/opensteamer-host-successor-inputs.rb" \
+        "macOS/scripts/opensteamer-session-display-physical-trial.rb" \
         "macOS/scripts/opensteamer-host-successor-contract.rb" \
         "macOS/scripts/import-prebuilt-host-successor.rb" \
         "macOS/scripts/verify-beluga-host-bundle.sh" \
         "macOS/scripts/${LAUNCHER_BASENAME}"
     do
         case "$relative" in
-            */opensteamer-host-successor-inputs.rb|*/opensteamer-host-successor-contract.rb|*/import-prebuilt-host-successor.rb|*/verify-beluga-host-bundle.sh)
+            */opensteamer-host-successor-inputs.rb|*/opensteamer-session-display-physical-trial.rb|*/opensteamer-host-successor-contract.rb|*/import-prebuilt-host-successor.rb|*/verify-beluga-host-bundle.sh)
                 [[ "${1:-}" == successor ]] || continue ;;
         esac
         path="${TOOLING_ROOT}/${relative}"
@@ -220,10 +222,12 @@ case "$MODE" in
             || fail 'compiled approved predecessor-reference digest is invalid'
         verify_clean_remote_tooling
         ;;
-    --verify-successor-cutover-preflight|--execute-authorized-successor-cutover)
+    --trial-authorized-successor-display|--verify-successor-cutover-preflight|--execute-authorized-successor-cutover)
         (( $# == 6 )) || fail 'successor mode requires profile/digest and capsule/two digests'
         verify_regular_file "${SCRIPT_DIRECTORY}/opensteamer-host-successor-inputs.rb" \
             "$SUCCESSOR_INPUTS_SHA256" 501 644 0 'successor inputs'
+        verify_regular_file "${SCRIPT_DIRECTORY}/opensteamer-session-display-physical-trial.rb" \
+            "$SESSION_DISPLAY_TRIAL_SHA256" 501 644 0 'session display trial'
         verify_regular_file "${SCRIPT_DIRECTORY}/opensteamer-host-successor-contract.rb" \
             "$SUCCESSOR_CONTRACT_SHA256" 501 644 0 'successor contract'
         verify_regular_file "${SCRIPT_DIRECTORY}/import-prebuilt-host-successor.rb" \

@@ -2,6 +2,7 @@
 # frozen_string_literal: true
 require "minitest/autorun"
 require_relative "../macOS/scripts/import-prebuilt-host-successor"
+require_relative "../macOS/scripts/opensteamer-session-display-physical-trial"
 
 class HostSuccessorContractTest < Minitest::Test
   Engine = OpenSteamerV91Cutover
@@ -98,7 +99,7 @@ class HostSuccessorContractTest < Minitest::Test
   end
 
   def test_direct_successor_live_modes_require_launcher_before_any_host_probe
-    %w[--verify-successor-cutover-preflight --execute-authorized-successor-cutover].each do |mode|
+    %w[--verify-successor-cutover-preflight --trial-authorized-successor-display --execute-authorized-successor-cutover].each do |mode|
       stdout, stderr, result = controller_subprocess(mode, File.join(@root, "absent-capsule"), "c" * 64, "d" * 64)
       assert_equal 1, result.exitstatus, "#{mode}: #{stderr}"
       assert_empty stdout
@@ -116,6 +117,117 @@ class HostSuccessorContractTest < Minitest::Test
     assert value.frozen?
     assert value.pins.frozen?
     assert value.baseline.frozen?
+  end
+
+  def trial_client
+    {"udid" => "00000000-0000000000000001", "build" => "1"}
+  end
+
+  def session_routes
+    [ ["input", "opensteamer Virtual Microphone", "99", "com.elamin.opensteamer.virtual-microphone.input"],
+      ["output", "Mac mini Speakers", "75", "BuiltInSpeakerDevice"],
+      ["system", "Mac mini Speakers", "75", "BuiltInSpeakerDevice"] ].to_h do |type, name, id, uid|
+      [type, JSON.generate({name: name, type: type, id: id, uid: uid})]
+    end
+  end
+
+  def test_session_display_profile_separates_predecessor_and_candidate_and_pins_routes
+    @profile.merge!("schema" => Successor::ReleaseContract::SESSION_DISPLAY_SCHEMA,
+                    "candidateIdleDisplay" => "sole-apple-headless-1920x1080", "idleAudioRoutes" => session_routes, "trialClient" => trial_client)
+    result = in_child(<<~RUBY)
+      E::Pins.bind_contract!(c)
+      puts JSON.generate([E::Pins.fetch(:LIVE_DISPLAY_MODE), E::Pins.candidate_idle_display_mode, E::Pins.fetch(:ROUTES)])
+    RUBY
+    assert_equal [Engine::Pins::LIVE_DISPLAY_MODE, Engine::Pins::HEADLESS_DISPLAY_MODE, session_routes], result
+    @profile["idleAudioRoutes"]["system"] = @profile["idleAudioRoutes"]["system"].sub("75", "74")
+    rejects(/system output device differs/) { contract }
+    @profile["idleAudioRoutes"]["input"] = @profile["idleAudioRoutes"]["input"].sub("com.elamin.", "another.")
+    rejects(/unrecognized input/) { contract }
+    @profile["candidateIdleDisplay"] = "any-landscape"
+    rejects(/unsupported candidate idle display/) { contract }
+  end
+
+  def test_stability_requires_the_native_headless_probe
+    host = Engine::RealHost.new
+    host.define_singleton_method(:current_display_mode) { Engine::Pins::LIVE_DISPLAY_MODE }
+    host.define_singleton_method(:probe_headless_display!) { raise Engine::Failure, "display still owned" }
+    assert_equal Engine::Pins::LIVE_DISPLAY_MODE, host.send(:current_candidate_display_mode)
+    rejects(/still owned/) { host.send(:current_candidate_display_mode, Engine::Pins::HEADLESS_DISPLAY_MODE) }
+    rejects(/unsupported/) { host.send(:current_candidate_display_mode, "landscape") }
+  end
+
+  def test_physical_receipt_requires_both_cycles_real_screen_and_matching_routes
+    trial = Engine::SessionDisplayPhysicalTrial
+    executable_sha = "1" * 64
+    routes = session_routes.transform_values do |raw|
+      uid = JSON.parse(raw)["uid"]
+      {"uid_hash" => Digest::SHA256.hexdigest(uid), "product_input" => uid.end_with?(".input")}
+    end
+    landscape = {"id" => 1, "active" => true, "main" => true, "vendor" => 0x756e6b6e,
+                 "product" => 0x76697274, "serial" => 0, "logical" => [1920, 1080], "pixels" => [1920, 1080]}
+    portrait = landscape.merge("id" => 2, "vendor" => 0x6f73, "product" => 0x1718, "serial" => 1,
+                               "logical" => [1080, 1920], "pixels" => [1080, 1920])
+    initial = {"display" => [landscape], "audio_routes" => routes}
+    steps = [true, false, true, false].map do |connected|
+      before, after = connected ? [trial::CONNECT, trial::DISCONNECT] : [trial::DISCONNECT, trial::CONNECT]
+      {"action" => before, "ui_before" => [before], "ui_after" => [after], "audio_routes" => routes,
+       "display" => [connected ? portrait : landscape],
+       "evidence_after_action" => %w[primary_media peer_connected ice_connected control_open media_ended].to_h { |key| [key, true] }}
+    end
+    counters = [1, 3].map { |n| %w[seq decoded presented contentChanges].to_h { |k| [k, n] }.merge("screenRequestID" => 1) }
+    colors = [[255, 0, 0], [0, 255, 0], [0, 0, 255]].map { |rgb| {"mean_rgb" => rgb, "saturated_fraction" => 0.9} }
+    shown = {"display" => [portrait], "audio_routes" => routes}
+    presentation = {"show_request" => 1, "hide_request" => 2, "host_diagnostics" => counters, "device_center_samples" => colors,
+                    "shown" => shown, "hidden" => shown}
+    %w[capture_started capture_stopped challenge_advanced connected_after_hide].each { |flag| presentation[flag] = true }
+    record = {"status" => "pass", "test" => "primary-device-display-cycle", "host_pid" => 123, "host_nonce" => "f" * 64, "iphone_udid" => trial_client.fetch("udid"),
+              "ios_build" => trial_client.fetch("build"), "host_sha256" => executable_sha, "launch_label" => "test", "initial" => initial,
+              "steps" => steps, "screen_presentation" => presentation}
+    Engine::Pins.stub(:fetch, session_routes) do
+      assert trial.verify_cycle!(record, executable_sha, "test", 123, "f" * 64, client: trial_client)
+      [->(r) { r["host_pid"] += 1 }, ->(r) { r["host_nonce"] = "c" * 64 }, ->(r) { r["iphone_udid"] = "other" }, ->(r) { r["host_sha256"] = "2" * 64 },
+       ->(r) { r["steps"].pop }, ->(r) { r["steps"][2]["evidence_after_action"]["control_open"] = false },
+       ->(r) { r["steps"][3]["display"][0]["product"] = 0x1718 }, ->(r) { r["initial"]["audio_routes"]["input"]["uid_hash"] = "f" * 64 },
+       ->(r) { r["steps"][1]["display"][0]["pixels"] = [1080, 1920] }, ->(r) { r["screen_presentation"]["capture_stopped"] = false },
+       ->(r) { r["screen_presentation"]["host_diagnostics"][1]["decoded"] = 1 },
+       ->(r) { r["screen_presentation"]["device_center_samples"] = [colors[1]] * 4 }].each do |mutate|
+        copy = JSON.parse(JSON.generate(record))
+        mutate.call(copy)
+        assert_raises(Engine::Failure) { trial.verify_cycle!(copy, executable_sha, "test", 123, "f" * 64, client: trial_client) }
+      end
+    end
+  end
+
+  def test_trial_watchdog_restores_on_parent_exit_and_releases_only_its_own_lock
+    lock = File.join(@root, "trial.lock")
+    Dir.mkdir(lock, 0o700)
+    restored = File.join(@root, "restored")
+    File.write(File.join(@root, "stop-intent.json"), "{}")
+    ready_r, ready_w = IO.pipe
+    worker = fork do
+      ready_r.close
+      Engine::Pins.stub(:fetch, lock) do
+        trial = Engine::SessionDisplayPhysicalTrial.new
+        trial.instance_variable_set(:@transaction, @root)
+        trial.instance_variable_set(:@lock_identity, trial.send(:file_identity, lock))
+        trial.define_singleton_method(:restore_original!) { File.write(restored, "restored") }
+        trial.send(:start_restoration_watchdog!)
+        ready_w.write("R")
+        ready_w.close
+        exit!(91)
+      end
+    end
+    ready_w.close
+    assert_equal "R", ready_r.read(1)
+    ready_r.close
+    _, status = Process.wait2(worker)
+    assert_equal 91, status.exitstatus
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 3
+    while File.exist?(lock) && Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+      sleep 0.02
+    end
+    assert_equal "restored", File.read(restored)
+    refute File.exist?(lock)
   end
 
   def test_namespaces_and_headers_bind_exact_profile

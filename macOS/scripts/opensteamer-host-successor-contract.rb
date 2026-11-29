@@ -8,7 +8,9 @@ module OpenSteamerHostSuccessor
 
   class ReleaseContract
     PROFILE_SCHEMA = "opensteamer.reviewed-host-successor-profile.v1"
+    SESSION_DISPLAY_SCHEMA = "opensteamer.reviewed-host-successor-profile.v2"
     BASELINE_SCHEMA = "opensteamer.independently-reviewed-current-host-baseline.v1"
+    PROVEN_BASELINE_SCHEMA = "opensteamer.independently-reviewed-current-host-baseline.v2"
     BUILD_SCHEMA = "opensteamer.independently-reviewed-prebuilt-host.v1"
     MODE = "independently-reviewed-current-baseline"
     PREDECESSOR_VERIFIERS = {
@@ -41,8 +43,23 @@ module OpenSteamerHostSuccessor
       @profile_path = path.dup.freeze
       @profile_sha = expected_sha.dup.freeze
       @profile = read_record!({ "path" => path, "sha256" => expected_sha }, "successor profile")
-      Checks.shape!(@profile, %w[schema namespace source candidate baseline reference launchSnapshot], "successor profile")
-      Util.fail!("successor profile schema differs") unless @profile["schema"] == PROFILE_SCHEMA
+      keys = %w[schema namespace source candidate baseline reference launchSnapshot]
+      case @profile["schema"]
+      when SESSION_DISPLAY_SCHEMA
+        keys += %w[candidateIdleDisplay idleAudioRoutes trialClient]
+        client = @profile["trialClient"]
+        Checks.shape!(client, %w[udid build], "physical trial client")
+        Util.fail!("invalid physical trial client") unless client["udid"].is_a?(String) &&
+          client["udid"].match?(/\A[0-9A-F]{8}-[0-9A-F]{16}\z/) && client["build"].is_a?(String) &&
+          client["build"].match?(/\A[1-9][0-9]{0,8}\z/)
+        Util.fail!("unsupported candidate idle display contract") unless
+          @profile["candidateIdleDisplay"] == "sole-apple-headless-1920x1080"
+      when PROFILE_SCHEMA
+        # Existing releases own the portrait display for their entire host lifetime.
+      else
+        Util.fail!("successor profile schema differs")
+      end
+      Checks.shape!(@profile, keys, "successor profile")
       @namespace = @profile.fetch("namespace")
       Util.fail!("successor namespace is malformed") unless @namespace.is_a?(String) &&
         @namespace.match?(/\Ahost-[a-z0-9]+(?:-[a-z0-9]+)*\z/) && @namespace.bytesize <= 64
@@ -78,6 +95,32 @@ module OpenSteamerHostSuccessor
       freeze
     end
 
+    def session_scoped_display?
+      @profile.fetch("schema") == SESSION_DISPLAY_SCHEMA
+    end
+
+    def self.reviewed_routes!(observations)
+      Checks.shape!(observations, %w[input output system], "reviewed idle audio routes")
+      approved = {
+        "input" => ["opensteamer Virtual Microphone", "com.elamin.opensteamer.virtual-microphone.input"],
+        "output" => ["Mac mini Speakers", "BuiltInSpeakerDevice"],
+        "system" => ["Mac mini Speakers", "BuiltInSpeakerDevice"]
+      }
+      approved.each do |type, (name, uid)|
+        raw = observations.fetch(type)
+        Util.fail!("invalid measured #{type} audio route") unless raw.is_a?(String) && raw.bytesize <= 256
+        observed = JSON.parse(raw, object_class: Util::DuplicateRejectingHash)
+        Checks.shape!(observed, %w[name type id uid], "#{type} route")
+        Util.fail!("unrecognized #{type} audio route") unless observed.values_at("name", "uid", "type") == [name, uid, type] &&
+          observed["id"].is_a?(String) && observed["id"].match?(/\A[1-9][0-9]{0,9}\z/)
+      end
+      Util.fail!("system output device differs from default output") unless
+        JSON.parse(observations.fetch("system")).fetch("id") == JSON.parse(observations.fetch("output")).fetch("id")
+      observations
+    rescue JSON::ParserError => error
+      Util.fail!("invalid measured audio route: #{error.message}")
+    end
+
     def verify_candidate_evidence!
       Checks.file!(@profile.fetch("candidate").fetch("buildEvidence"), "reviewed candidate build attestation", mode: 0o600)
       Checks.file!(@build_attestation.fetch("buildLog"), "reviewed candidate build log", mode: 0o600)
@@ -87,6 +130,10 @@ module OpenSteamerHostSuccessor
     def verify_baseline_evidence!
       Checks.file!({ "path" => @profile_path, "sha256" => @profile_sha }, "successor profile", mode: 0o600)
       Checks.file!(@profile.fetch("baseline"), "reviewed current baseline", mode: 0o600)
+      if @baseline["schema"] == PROVEN_BASELINE_SCHEMA
+        prior_build = read_record!(@baseline.fetch("reviewedBuildEvidence"), "predecessor build evidence")
+        Checks.file!(prior_build.fetch("buildLog"), "prior build log", mode: 0o600)
+      end
       Checks.file!(@baseline.fetch("copyManifest"), "reviewed predecessor copy manifest", mode: 0o600)
       Checks.file!(@baseline.fetch("bundleVerifier"), "reviewed predecessor verifier", mode: 0o755)
       Util.directory!(@baseline.fetch("observerDirectory"), "reviewed predecessor observer directory", mode: 0o700, owner: Process.euid)
@@ -176,10 +223,28 @@ module OpenSteamerHostSuccessor
     end
 
     def validate_baseline!
-      Checks.shape!(@baseline, %w[schema mode sourceBuildProvenance executableSHA256 frameworkSHA256 infoPlistSHA256 executableCDHash designatedRequirement launchPlistSHA256 copyManifest bundleVerifier observerDirectory], "baseline")
-      Util.fail!("baseline is not independently reviewed current signed bytes") unless
-        @baseline["schema"] == BASELINE_SCHEMA && @baseline["mode"] == MODE &&
-        @baseline["sourceBuildProvenance"] == "unestablished"
+      keys = %w[schema mode sourceBuildProvenance executableSHA256 frameworkSHA256 infoPlistSHA256 executableCDHash designatedRequirement launchPlistSHA256 copyManifest bundleVerifier observerDirectory]
+      Util.fail!("expected an independently reviewed baseline") unless @baseline["mode"] == MODE
+      case @baseline["schema"]
+      when BASELINE_SCHEMA
+        Util.fail!("baseline source provenance was not independently reviewed") unless @baseline["sourceBuildProvenance"] == "unestablished"
+      when PROVEN_BASELINE_SCHEMA
+        keys << "reviewedBuildEvidence"
+        Util.fail!("known baseline lacks source build evidence") unless @baseline["sourceBuildProvenance"] == "independently-reviewed-source-build"
+        require_descriptor!(@baseline["reviewedBuildEvidence"], "predecessor build evidence")
+        build = read_record!(@baseline.fetch("reviewedBuildEvidence"), "predecessor build evidence")
+        Checks.shape!(build, %w[schema review sourceCommit sourceTree executableSHA256 frameworkSHA256 infoPlistSHA256 executableCDHash frameworkCDHash copyManifestSHA256 buildLog], "predecessor build evidence")
+        %w[sourceCommit sourceTree].each { |k| Checks.hash!(build[k], 40, "predecessor #{k}") }
+        Util.fail!("baseline does not match the reviewed predecessor build") unless
+          build["schema"] == BUILD_SCHEMA && build["review"] == @baseline["sourceBuildProvenance"] &&
+          %w[executableSHA256 frameworkSHA256 infoPlistSHA256 executableCDHash].all? { |k| build[k] == @baseline[k] } &&
+          build.fetch("copyManifestSHA256") == @baseline.fetch("copyManifest").fetch("sha256")
+        require_descriptor!(build["buildLog"], "prior build log")
+        Checks.file!(build.fetch("buildLog"), "prior build log", mode: 0o600)
+      else
+        Util.fail!("unrecognized reviewed baseline schema")
+      end
+      Checks.shape!(@baseline, keys, "baseline")
       %w[executableSHA256 frameworkSHA256 infoPlistSHA256 launchPlistSHA256].each do |key|
         Checks.hash!(@baseline[key], 64, "baseline #{key}")
       end
@@ -202,9 +267,17 @@ module OpenSteamerHostSuccessor
     def build_pins
       source = @profile.fetch("source")
       runtime = Legacy::Pins::RUNTIME_ROOT
+      route_pins = {}
+      if session_scoped_display?
+        routes = self.class.reviewed_routes!(@profile.fetch("idleAudioRoutes"))
+        route_names = %w[input output system].map { |type| "#{type}=#{JSON.parse(routes.fetch(type)).fetch('uid')}" }.join(" ")
+        route_pins = { ROUTES: routes, ROUTE_MONITOR_READY: "READY #{route_names}",
+                       ROUTE_MONITOR_RESULT: "RESULT notifications=0 teardown=clean #{route_names}" }
+      end
       {
         SOURCE_BRANCH: source.fetch("branch"), SOURCE_UPSTREAM: source.fetch("upstream"),
-        SOURCE_COMMIT: source.fetch("commit"), SOURCE_TREE: source.fetch("tree"), TOOLING_FILES: TOOL_FILES,
+        SOURCE_COMMIT: source.fetch("commit"), SOURCE_TREE: source.fetch("tree"),
+        TOOLING_FILES: session_scoped_display? ? TOOL_FILES.merge("macOS/scripts/opensteamer-session-display-physical-trial.rb" => 0o644) : TOOL_FILES,
         V90_CDHASH: @baseline.fetch("executableCDHash"),
         V90_DESIGNATED_REQUIREMENT: @baseline.fetch("designatedRequirement"),
         V90_EXECUTABLE_SHA256: @baseline.fetch("executableSHA256"),
@@ -222,7 +295,7 @@ module OpenSteamerHostSuccessor
         V91_JOURNAL_HEADER: "OPENSTEAMER_PAIRED_HOST_UPDATE_SUCCESSOR_#{@profile_sha}",
         PAYLOAD_SCHEMA: "opensteamer.prebuilt-host-successor-payload.v1",
         PAYLOAD_KEYS: Legacy::Pins::PAYLOAD_KEYS + %w[successorProfileSHA256 artifactBuildEvidenceSHA256 artifactBuildLogSHA256]
-      }
+      }.merge(route_pins)
     end
 
     def map_record(text, outgoing)

@@ -43,19 +43,22 @@ module OpenSteamerV91Cutover
       V91_ACTIVE_POINTER V91_LOCK V91_JOURNAL_HEADER PAYLOAD_KEYS PAYLOAD_SCHEMA
     ].freeze
 
+    SESSION_ROUTE_KEYS = %i[ROUTES ROUTE_MONITOR_READY ROUTE_MONITOR_RESULT].freeze
+
     def bind_contract!(contract)
       raise Failure, "release contract was already bound" if @contract
       raise Failure, "release pins were already observed; late binding is forbidden" if @pins_observed
       raise Failure, "release contract must be a verified immutable successor contract" unless
         defined?(OpenSteamerHostSuccessor::ReleaseContract) &&
         contract.instance_of?(OpenSteamerHostSuccessor::ReleaseContract) && contract.frozen?
-      raise Failure, "release contract pin set differs" unless contract.pins.keys.sort == RELEASE_KEYS.sort
+      keys = contract.session_scoped_display? ? RELEASE_KEYS + SESSION_ROUTE_KEYS : RELEASE_KEYS
+      raise Failure, "release contract pin set differs" unless contract.pins.keys.sort == keys.sort
       @contract = contract
     end
 
     def fetch(name)
       @pins_observed = true
-      @contract && RELEASE_KEYS.include?(name) ? @contract.pins.fetch(name) : const_get(name, false)
+      @contract && @contract.pins.key?(name) ? @contract.pins.fetch(name) : const_get(name, false)
     end
 
     def contract
@@ -76,6 +79,10 @@ module OpenSteamerV91Cutover
 
     def candidate_verifier_flags
       @contract ? ["--media-integration-v1"] : []
+    end
+
+    def candidate_idle_display_mode
+      @contract&.session_scoped_display? ? HEADLESS_DISPLAY_MODE : LIVE_DISPLAY_MODE
     end
 
     def state_out(state)
@@ -200,6 +207,7 @@ module OpenSteamerV91Cutover
     V90_COMMITTED_COPY_MANIFEST = "#{V90_EVIDENCE}/v90-candidate-app-copy-manifest.txt"
 
     LIVE_LOCK_PATH = "/Users/ahmed/Library/Application Support/com.elamin.AudioStreamer.CaptureServer.runtime/worldwide-host.lock"
+    HEADLESS_DISPLAY_MODE = "1920x1080@1920x1080 60.00Hz"
     LIVE_DISPLAY_MODE = "1080x1920@1080x1920 60.00Hz"
     ROUTES = {
       "output" => '{"name": "Mac mini Speakers", "type": "output", "id": "102", "uid": "BuiltInSpeakerDevice"}',
@@ -1812,7 +1820,7 @@ module OpenSteamerV91Cutover
         pid=#{@new_pid}
         nonce=#{@new_nonce}
         target=v91
-        selected=#{Pins.fetch(:LIVE_DISPLAY_MODE)}
+        selected=#{Pins.candidate_idle_display_mode}
         candidate_executable_sha256=#{@candidate_executable_sha}
         payload_manifest_sha256=#{@payload_sha}
         handoff_sha256=#{@handoff_sha}
@@ -1842,7 +1850,7 @@ module OpenSteamerV91Cutover
         pid=#{@new_pid}
         nonce=#{@new_nonce}
         target=v91
-        selected=#{Pins.fetch(:LIVE_DISPLAY_MODE)}
+        selected=#{Pins.candidate_idle_display_mode}
         candidate_executable_sha256=#{@candidate_executable_sha}
         payload_manifest_sha256=#{@payload_sha}
         handoff_sha256=#{@handoff_sha}
@@ -2610,9 +2618,7 @@ module OpenSteamerV91Cutover
       pid = Process.spawn(
         binary,
         event_path,
-        "BlackHole2ch_UID",
-        "BuiltInSpeakerDevice",
-        "BuiltInSpeakerDevice",
+        *%w[input output system].map { |type| JSON.parse(Pins.fetch(:ROUTES).fetch(type)).fetch("uid") },
         in: reader,
         out: stdout_file,
         err: stderr_file,
@@ -3421,11 +3427,13 @@ module OpenSteamerV91Cutover
       [pids.first, runs.first]
     end
 
-    def verify_dynamic_process!(pid, expected_start: nil, expected_cdhash:)
+    def verify_dynamic_process!(pid, expected_start: nil, expected_cdhash:, app: Pins.fetch(:LIVE_APP))
+      executable = File.join(app, "Contents/MacOS/CaptureServer")
+      framework = File.join(app, "Contents/Frameworks/LiveKitWebRTC.framework/Versions/A/LiveKitWebRTC")
       process_set = Util.capture!("/usr/bin/pgrep", "-x", "CaptureServer").strip
       Util.fail!("unexpected CaptureServer process set") unless process_set == pid.to_s
       command = Util.capture!("/bin/ps", "-p", pid.to_s, "-ww", "-o", "command=").strip
-      Util.fail!("host command differs from ten-argument contract") unless command == Pins.fetch(:LAUNCH_ARGUMENTS).join(" ")
+      Util.fail!("host command differs from ten-argument contract") unless command == [executable, *Pins.fetch(:LAUNCH_ARGUMENTS).drop(1)].join(" ")
       start = Util.capture!("/bin/ps", "-p", pid.to_s, "-o", "lstart=").split.join(" ")
       Util.fail!("host process-start identity mismatch") if expected_start && start != expected_start
       command!("/usr/bin/codesign", *Pins.fetch(:DYNAMIC_CODESIGN_VERIFY_ARGUMENTS), "+#{pid}")
@@ -3438,9 +3446,9 @@ module OpenSteamerV91Cutover
         expected_cdhash: expected_cdhash
       )
       text = Util.capture!("/usr/sbin/lsof", "-a", "-p", pid.to_s, "-d", "txt", "-Fn")
-      Util.fail!("live process text mapping differs") unless text.lines.map(&:chomp).count("n#{Pins.fetch(:LIVE_EXECUTABLE)}") == 1
+      Util.fail!("live process text mapping differs") unless text.lines.map(&:chomp).count("n#{executable}") == 1
       mappings = Util.capture!("/usr/sbin/lsof", "-a", "-p", pid.to_s, "-Fn")
-      Util.fail!("live process lacks pinned media-framework mapping") unless mappings.lines.map(&:chomp).include?("n#{Pins.fetch(:LIVE_FRAMEWORK)}")
+      Util.fail!("live process lacks pinned media-framework mapping") unless mappings.lines.map(&:chomp).include?("n#{framework}")
       true
     end
 
@@ -3501,7 +3509,7 @@ module OpenSteamerV91Cutover
       verify_dynamic_process!(pid, expected_cdhash: @candidate_cdhash)
       capture_candidate_root_xattrs!
       verify_installed_candidate_bytes!
-      Util.fail!("V91 display mode did not settle") unless current_display_mode == Pins.fetch(:LIVE_DISPLAY_MODE)
+      Util.fail!("candidate idle display did not settle") unless current_candidate_display_mode == Pins.candidate_idle_display_mode
       @candidate_session = observe_candidate_session!(@session, fresh_generation: true)
       verify_routes!
       route_monitor_clean!
@@ -3524,8 +3532,8 @@ module OpenSteamerV91Cutover
       verify_installed_candidate_bytes!
       Util.fail!("secondary-viewer manager generation changed during stability proof") unless
         readiness_generation! == @candidate_manager_generation
-      Util.fail!("V91 display mode changed during stability proof") unless
-        current_display_mode == Pins.fetch(:LIVE_DISPLAY_MODE)
+      Util.fail!("candidate idle display changed during stability proof") unless
+        current_candidate_display_mode == Pins.candidate_idle_display_mode
       @candidate_session = observe_candidate_session!(@candidate_session)
       verify_routes!
       route_monitor_clean!
@@ -3555,6 +3563,20 @@ module OpenSteamerV91Cutover
       Util.fail!("candidate stability window was shorter than #{duration} seconds") if
         monotonic_now < final_deadline
       true
+    end
+
+    def current_candidate_display_mode(expected = Pins.candidate_idle_display_mode)
+      return current_display_mode if expected == Pins.fetch(:LIVE_DISPLAY_MODE)
+      Util.fail!("unsupported idle display contract") unless expected == Pins::HEADLESS_DISPLAY_MODE
+
+      # The immutable --headless probe requires exactly one online, main Apple placeholder
+      # at 1920x1080@1920x1080. A landscape mode on an owned virtual display cannot pass.
+      probe_headless_display!
+      Pins::HEADLESS_DISPLAY_MODE
+    end
+
+    def probe_headless_display!
+      Util.capture!(helper_path("verify-live-display-topology-v23"), "--headless")
     end
 
     def current_display_mode
@@ -6116,7 +6138,8 @@ module OpenSteamerV91Cutover
         puts contract.profile.fetch("source").values_at("branch", "upstream")
         return 0
       end
-      if %w[--verify-successor-cutover-preflight --execute-authorized-successor-cutover].include?(mode)
+      physical_trial = mode == "--trial-authorized-successor-display"
+      if physical_trial || %w[--verify-successor-cutover-preflight --execute-authorized-successor-cutover].include?(mode)
         Util.fail!("successor mode requires profile/digest and capsule/two digests") unless argv.length == 5
         require_relative "opensteamer-host-successor-contract"
         contract = OpenSteamerHostSuccessor::ReleaseContract.new(argv.shift, argv.shift)
@@ -6145,8 +6168,18 @@ module OpenSteamerV91Cutover
             previous[signal] = Signal.trap(signal) { raise Interrupt, "received #{signal}" }
           end
           begin
-            coordinator.execute!
-            puts(Pins.contract ? "successor_cutover=committed" : "v91_cutover=committed")
+            if physical_trial
+              require_relative "opensteamer-session-display-physical-trial"
+              SessionDisplayPhysicalTrial.new.run_trial!(capsule)
+            else
+              if Pins.contract && Pins.contract.session_scoped_display?
+                require_relative "opensteamer-session-display-physical-trial"
+                capsule.verify!
+                SessionDisplayPhysicalTrial.verify_promotion!(capsule)
+              end
+              coordinator.execute!
+              puts(Pins.contract ? "successor_cutover=committed" : "v91_cutover=committed")
+            end
           ensure
             previous.each { |signal, handler| Signal.trap(signal, handler) }
           end

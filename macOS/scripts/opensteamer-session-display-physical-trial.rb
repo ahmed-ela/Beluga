@@ -1,0 +1,351 @@
+# frozen_string_literal: true
+
+# Reversible on-device verification. The production bundle and both of its launch
+# plists remain in place. The sole worldwide host lock is never shared by the two
+# processes. Only a successful physical trial followed by exact restoration
+# publishes the receipt accepted by the separate production cutover.
+module OpenSteamerV91Cutover
+  class SessionDisplayPhysicalTrial < RealHost
+    DOMAIN = "gui/501"
+    RECEIPT = "verified-session-display-trial.json"
+    CONNECT = "Connect to Paired Mac"
+    DISCONNECT = "Disconnect Remote Mac"
+
+    def self.verify_cycle!(record, candidate, job, pid, nonce, client: Pins.contract.profile.fetch("trialClient"))
+      Util.fail!("physical cycle source or session differs") unless record.is_a?(Hash) &&
+        record["status"] == "pass" && record["test"] == "primary-device-display-cycle" &&
+        record["iphone_udid"] == client.fetch("udid") && record["ios_build"] == client.fetch("build") && record["host_sha256"] == candidate &&
+        nonce.is_a?(String) && nonce.match?(/\A[a-f0-9]{64}\z/) && record["host_nonce"] == nonce &&
+        record["host_pid"] == pid && record["launch_label"] == job &&
+        record["steps"].is_a?(Array) && record["steps"].map { |s| s.fetch("action") } == [CONNECT, DISCONNECT, CONNECT, DISCONNECT]
+      initial = record.fetch("initial")
+      initial_display = exact_display!(initial, false)
+      initial_routes = initial.fetch("audio_routes")
+      expected_routes = Pins.fetch(:ROUTES).transform_values do |raw|
+        uid = JSON.parse(raw).fetch("uid")
+        {"uid_hash" => Digest::SHA256.hexdigest(uid), "product_input" => uid == "com.elamin.opensteamer.virtual-microphone.input"}
+      end
+      Util.fail!("physical microphone or speaker routes differ") unless initial_routes == expected_routes
+      portrait = nil
+      record.fetch("steps").each_with_index do |step, index|
+        connected = index.even?
+        display = exact_display!(step, connected)
+        Util.fail!("phone UI did not confirm the requested action") unless
+          step.fetch("ui_before").include?(connected ? CONNECT : DISCONNECT) &&
+          step.fetch("ui_after").include?(connected ? DISCONNECT : CONNECT)
+        if connected
+          observed = display.reject { |key, _| key == "id" }
+          portrait ||= observed
+          Util.fail!("reconnected portrait differs") unless portrait == observed
+          %w[primary_media peer_connected ice_connected control_open].each do |key|
+            Util.fail!("missing connection evidence: #{key}") unless step.fetch("evidence_after_action")[key] == true
+          end
+        else
+          Util.fail!("desktop, audio routes, or disconnect proof differed") unless
+            display.reject { |k, _| k == "id" } == initial_display.reject { |k, _| k == "id" } &&
+            step.fetch("audio_routes") == initial_routes && step.fetch("evidence_after_action")["media_ended"] == true
+        end
+      end
+      verify_screen!(record.fetch("screen_presentation"), portrait, initial_routes)
+      true
+    rescue KeyError, TypeError => error
+      Util.fail!("physical evidence is incomplete: #{error.message}")
+    end
+
+    def self.verify_screen!(proof, portrait, routes)
+      Util.fail!("phone screen show or hide was unverified") unless
+        %w[capture_started capture_stopped challenge_advanced connected_after_hide].all? { |k| proof[k] == true } &&
+        proof["show_request"].is_a?(Integer) && proof["show_request"] > 0 &&
+        proof["hide_request"].is_a?(Integer) && proof["hide_request"] > proof["show_request"]
+      %w[shown hidden].each do |key|
+        checkpoint = proof.fetch(key)
+        Util.fail!("screen visibility changed the desktop or routes") unless
+          exact_display!(checkpoint, true).reject { |k, _| k == "id" } == portrait && checkpoint["audio_routes"] == routes
+      end
+      samples = proof.fetch("host_diagnostics")
+      keys = %w[seq decoded presented contentChanges]
+      Util.fail!("physical renderer progress was not observed") unless samples.is_a?(Array) && samples.size == 2 &&
+        samples.all? { |row| row["screenRequestID"] == proof["show_request"] &&
+          keys.all? { |k| row[k].is_a?(Integer) && row[k] >= 0 } } &&
+        keys.all? { |k| samples.last[k] > samples.first[k] }
+      pixels = proof.fetch("device_center_samples")
+      Util.fail!("iPhone capture challenge did not visibly change") unless pixels.is_a?(Array) && (3..8).cover?(pixels.size) &&
+        pixels.all? { |sample| sample["saturated_fraction"].is_a?(Numeric) && (0.2..1).cover?(sample["saturated_fraction"]) &&
+          sample["mean_rgb"].is_a?(Array) && sample["mean_rgb"].size == 3 &&
+          sample["mean_rgb"].all? { |v| v.is_a?(Integer) && (0..255).cover?(v) } } &&
+        pixels.drop(1).any? { |sample| sample["mean_rgb"].zip(pixels.first["mean_rgb"]).any? { |a, b| (a - b).abs >= 24 } }
+    end
+
+    def self.exact_display!(step, connected)
+      displays = step.fetch("display")
+      Util.fail!("physical record lacks a sole active main display") unless
+        displays.is_a?(Array) && displays.size == 1 && displays.first.is_a?(Hash) &&
+        displays.first["main"] == true && displays.first["active"] == true
+      display = displays.first
+      dimensions = connected ? [1080, 1920] : [1920, 1080]
+      identity = connected ? [0x6f73, 0x1718] : [0x756e6b6e, 0x76697274]
+      Util.fail!("physical display geometry or identity differs") unless
+        display["logical"] == dimensions && display["pixels"] == dimensions &&
+        display.values_at("vendor", "product") == identity && (!connected || display["serial"] == 1)
+      display
+    end
+
+    def self.verify_promotion!(capsule)
+      profile = Pins.contract
+      path = File.join(File.dirname(profile.profile_path), RECEIPT)
+      Util.regular_file!(path, "restored physical trial receipt", owner: Process.euid, mode: 0o600, links: 1)
+      r = JSON.parse(File.read(path), object_class: Util::DuplicateRejectingHash)
+      Util.fail!("physical receipt is for a different candidate, profile, capsule, or predecessor") unless
+        r["label"].is_a?(String) && r["label"].match?(/\Aorg\.example\.opensteamer\.session-display-trial-[a-f0-9-]{36}\z/) &&
+        r["trialPID"].is_a?(Integer) && r["trialPID"].positive? &&
+        r["schema"] == "beluga.session-display-reversible-trial.v1" && r["restored"] == true &&
+        r["profileSHA256"] == profile.profile_sha && r["payloadSHA256"] == Util.sha256(File.join(capsule.root, "v91-deployment-payload-manifest.json")) &&
+        r["predecessorSHA256"] == Pins.fetch(:V90_EXECUTABLE_SHA256)
+      report = OpenSteamerHostSuccessor::Checks.file!(r.fetch("report"), "physical cycle", mode: 0o600)
+      report_bytes = File.binread(report, 131_073)
+      Util.fail!("physical report changed while reading") unless report_bytes.bytesize <= 131_072 &&
+        Digest::SHA256.hexdigest(report_bytes) == r.fetch("report").fetch("sha256")
+      cycle = JSON.parse(report_bytes, object_class: Util::DuplicateRejectingHash)
+      verify_cycle!(cycle, profile.profile.fetch("candidate").fetch("executableSHA256"), r.fetch("label"), r.fetch("trialPID"), r.fetch("trialNonce"))
+      Util.fail!("physical evidence refers to another app") unless cycle["candidate_executable"] == File.join(capsule.paths.fetch(:candidate), "Contents/MacOS/CaptureServer")
+      true
+    end
+
+    def run_trial!(capsule)
+      Util.fail!("session-scoped display contract required") unless Pins.contract.session_scoped_display?
+      @capsule = capsule
+      @parent = File.dirname(Pins.contract.profile_path)
+      Util.directory!(@parent, "private trial parent", mode: 0o700, owner: Process.euid)
+      @receipt_path = File.join(@parent, RECEIPT)
+      Util.fail!("verified trial already exists") if File.exist?(@receipt_path) || File.symlink?(@receipt_path)
+      Coordinator.new(self, capsule).preflight!
+      @transaction = Dir.mktmpdir("physical-display-trial-", @parent)
+      stage_post_stop_evidence!(capsule)
+      @label = "org.example.opensteamer.session-display-trial-#{SecureRandom.uuid.downcase}"
+      @job = "#{DOMAIN}/#{@label}"
+      @trial_plist = File.join(@transaction, "candidate.plist")
+      @trial_log = File.join(@transaction, "trial.stdout")
+      @result_path = File.join(@transaction, "phone-cycle.json")
+      @candidate_app = capsule.paths.fetch(:candidate)
+      @candidate_executable = File.join(@candidate_app, "Contents/MacOS/CaptureServer")
+      prior = registration!(Pins.fetch(:LAUNCH_LABEL))
+      @restore_plist = prior.fetch(:path)
+      Util.fail!("unrecognized predecessor launch directory") unless
+        File.dirname(@restore_plist) == File.dirname(Pins.fetch(:LAUNCH_AGENT))
+      verify_restore_plist!
+      @original_plist_identity = file_identity(@restore_plist)
+      @saved_pairing = PairingMetadata.observe!
+      write_trial_plist!
+      original = @predecessor_runtime
+      completed = false
+      begin
+        create_owned_directory!(Pins.fetch(:V91_LOCK), 0o700, "test/production exclusion") { |id| @lock_identity = id }
+        verify_retry_namespace_after_lock!
+        start_route_monitor!
+        capsule.verify!
+        verify_post_stop_evidence!(capsule)
+        @session = verify_live_v90!(@session)
+        route_monitor_clean!
+        # The watchdog is active before the first potentially partial launchd request.
+        Thread.handle_interrupt(Interrupt => :never) { start_restoration_watchdog! }
+        @may_have_stopped = true
+        write_json!("stop-intent.json", { "pid" => original.pid, "originalPlist" => @restore_plist })
+        command!("/bin/launchctl", "bootout", Pins.fetch(:LAUNCH_LABEL))
+        wait_until!(22, "predecessor failed to release its lock and desktop") { runtime_absent? }
+        route_monitor_clean!
+        command!("/bin/launchctl", "bootstrap", DOMAIN, @trial_plist)
+        wait_until!(95, "trial candidate did not become available with a landscape desktop") do
+          begin
+            @trial_pid = trial_identity!
+            @trial_nonce = strict_lock_record.fetch(:nonce)
+            SessionFence.observe!(@trial_log, @trial_pid, @trial_nonce)
+            current_candidate_display_mode == Pins.candidate_idle_display_mode
+          rescue Failure
+            false
+          end
+        end
+        route_monitor_clean!
+        ready = { "pid" => @trial_pid, "label" => @label, "executable" => @candidate_executable, "log" => @trial_log,
+                  "candidateSHA256" => @candidate_executable_sha, "nonce" => @trial_nonce, "result" => @result_path }
+        write_json!("trial.ready.json", ready)
+        puts "physical_trial_ready=#{File.join(@transaction, 'trial.ready.json')}"
+        STDOUT.flush
+        verified_report_sha = verified_report_identity = nil
+        wait_until!(300, "physical verification did not finish before the trial deadline", interval: 1) do
+          if File.exist?(@result_path)
+            Util.regular_file!(@result_path, "phone evidence", mode: 0o600, owner: Process.euid, links: 1)
+            Util.fail!("phone evidence exceeds limit") if File.size(@result_path) > 131_072
+            report_bytes = File.binread(@result_path, 131_073)
+            Util.fail!("phone evidence exceeds limit") if report_bytes.bytesize > 131_072
+            record = JSON.parse(report_bytes, object_class: Util::DuplicateRejectingHash)
+            Util.fail!("physical test reported failure") if record["status"] == "failed"
+            if record["status"] == "pass"
+              self.class.verify_cycle!(record, @candidate_executable_sha, @label, @trial_pid, @trial_nonce)
+              Util.fail!("physical evidence executable changed") unless record["candidate_executable"] == @candidate_executable
+              verified_report_sha = Digest::SHA256.hexdigest(report_bytes)
+              verified_report_identity = file_identity(@result_path)
+              next true
+            end
+          end
+          false
+        end
+        Util.fail!("trial host generation changed") unless trial_identity! == @trial_pid && strict_lock_record.fetch(:nonce) == @trial_nonce
+        SessionFence.observe!(@trial_log, @trial_pid, @trial_nonce)
+        probe_headless_display!
+        route_monitor_clean!
+        verify_pairing_metadata!
+        completed = true
+      ensure
+        Thread.handle_interrupt(Interrupt => :never) do
+          restored = !@may_have_stopped
+          begin
+            restore_original! if @may_have_stopped
+            restored = true
+          ensure
+            begin
+              stop_route_monitor! if @route_monitor
+            ensure
+              begin
+                if restored && @lock_identity
+                  remove_empty_directory_exact!(Pins.fetch(:V91_LOCK), @lock_identity)
+                  @lock_identity = nil
+                end
+              ensure
+                finish_watchdog!
+              end
+            end
+          end
+        end
+      end
+      if completed
+        assert_identity!(@result_path, verified_report_identity, "verified physical cycle")
+        Util.exact_file!(@result_path, verified_report_sha, "original verified physical cycle", mode: 0o600, owner: Process.euid, links: 1)
+        proof = { "schema" => "beluga.session-display-reversible-trial.v1", "restored" => true,
+                  "profileSHA256" => Pins.contract.profile_sha, "payloadSHA256" => Util.sha256(File.join(capsule.root, "v91-deployment-payload-manifest.json")),
+                  "predecessorSHA256" => Pins.fetch(:V90_EXECUTABLE_SHA256), "label" => @label, "trialPID" => @trial_pid, "trialNonce" => @trial_nonce,
+                  "report" => { "path" => @result_path, "sha256" => verified_report_sha } }
+        write_durable(@receipt_path, JSON.generate(proof) + "\n", 0o600, exclusive: true)
+        self.class.verify_promotion!(capsule)
+        puts "physical_trial_verified=#{@receipt_path}"
+      end
+    end
+
+    private
+
+    def write_json!(name, obj)
+      write_durable(File.join(@transaction, name), JSON.generate(obj) + "\n", 0o600, exclusive: true)
+    end
+
+    def registration!(job)
+      text = Util.capture!("/bin/launchctl", "print", job)
+      paths = text.scan(/^\s*path = (\/[^\n]+)$/).flatten
+      Util.fail!("ambiguous launchd pathname") unless paths.length == 1
+      pids = text.scan(/^\s*pid = ([1-9][0-9]*)\s*$/).flatten.map(&:to_i)
+      Util.fail!("ambiguous launchd PID") if pids.length > 1
+      {path: paths.first, pid: pids.first}
+    end
+
+    def present?(job)
+      _out, err, status = Open3.capture3("/bin/launchctl", "print", job)
+      return true if status.success?
+      Util.fail!("could not determine launchd registration") unless status.exitstatus == 113 && err.include?("Could not find service")
+      false
+    end
+
+    def verify_restore_plist!
+      Util.exact_file!(@restore_plist, Pins.fetch(:LAUNCH_AGENT_SHA256), "original launch plist", mode: 0o600, owner: Process.euid)
+      assert_identity!(@restore_plist, @original_plist_identity, "original launch plist") if @original_plist_identity
+    end
+
+    def write_trial_plist!
+      parsed = JSON.parse(Util.capture!("/usr/bin/plutil", "-convert", "json", "-o", "-", @restore_plist))
+      parsed["Label"] = @label
+      parsed.fetch("ProgramArguments")[0] = @candidate_executable
+      parsed["KeepAlive"] = false
+      err = File.join(@transaction, "trial.stderr")
+      parsed["StandardOutPath"] = @trial_log
+      parsed["StandardErrorPath"] = err
+      [err, @trial_log].each { |f| write_durable(f, "", 0o600, exclusive: true) }
+      plist = Util.capture!("/usr/bin/plutil", "-convert", "xml1", "-o", "-", "-", stdin_data: JSON.generate(parsed))
+      write_durable(@trial_plist, plist, 0o600, exclusive: true)
+    end
+
+    def trial_identity!
+      state = registration!(@job)
+      Util.fail!("trial launch registration differs") unless state[:path] == @trial_plist && state[:pid]
+      pid = state.fetch(:pid)
+      Util.fail!("trial generation lock differs") unless strict_lock_record.fetch(:pid) == pid
+      verify_dynamic_process!(pid, expected_cdhash: @candidate_cdhash, app: @candidate_app)
+      pid
+    end
+
+    def restore_original!
+      if present?(@job)
+        state = registration!(@job)
+        Util.fail!("trial job no longer belongs to this run") unless state[:path] == @trial_plist
+        command!("/bin/launchctl", "bootout", @job)
+      end
+      verify_restore_plist!
+      verify_installed_v90_bytes!
+      if present?(Pins.fetch(:LAUNCH_LABEL))
+        Util.fail!("unexpected replacement production registration") unless registration!(Pins.fetch(:LAUNCH_LABEL))[:path] == @restore_plist
+      else
+        wait_until!(35, "trial did not release host lock and desktop") { runtime_absent? }
+        command!("/bin/launchctl", "bootstrap", DOMAIN, @restore_plist)
+      end
+      # The new generation necessarily has a different PID/nonce; rebind independently.
+      original = @predecessor_runtime
+      @predecessor_runtime = nil
+      wait_until!(95, "restored predecessor failed identity, pairing, idle, route, or desktop verification") do
+        begin
+          observed = capture_predecessor_runtime_snapshot!
+          if original && observed.pid != original.pid
+            original.fresh_generation!(observed.pid, observed.nonce)
+            SessionFence.observe!(Pins.fetch(:LAUNCH_STDOUT), observed.pid, observed.nonce, prior: @session, fresh_generation: true)
+          else
+            original.assert_same!(observed) if original
+          end
+          verify_live_v90!(nil)
+          PairingMetadata.assert_same!(@saved_pairing, PairingMetadata.observe!)
+          true
+        rescue Failure
+          false
+        end
+      end
+    end
+
+    # launchd bootout is ephemeral, but a killed testing shell should also restore
+    # the production host without waiting for another login. The child takes over
+    # only on EOF, never while the live controller is completing its own cleanup.
+    def start_restoration_watchdog!
+      rd, wr = IO.pipe
+      @watchdog = fork do
+        wr.close
+        @route_monitor.fetch(:stdin).close if @route_monitor
+        %w[INT TERM HUP].each { |s| Signal.trap(s, "IGNORE") }
+        clean = rd.read == "DONE"
+        unless clean
+          if File.exist?(File.join(@transaction, "stop-intent.json"))
+            restore_original!
+          end
+          remove_empty_directory_exact!(Pins.fetch(:V91_LOCK), @lock_identity) if File.directory?(Pins.fetch(:V91_LOCK))
+        end
+        exit!(0)
+      rescue Exception => error
+        warn "physical trial restoration watchdog: #{error.message}"
+        exit!(1)
+      end
+      rd.close
+      @guard_writer = wr
+    end
+
+    def finish_watchdog!
+      return unless @guard_writer
+      # If normal cleanup failed, let the independent watchdog retry restoration.
+      @guard_writer.write("DONE") unless @lock_identity
+      @guard_writer.close
+      _, status = Process.wait2(@watchdog)
+      Util.fail!("physical trial watchdog could not confirm recovery") unless status.success?
+    end
+  end
+end
