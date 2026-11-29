@@ -198,6 +198,32 @@ class HostSuccessorContractTest < Minitest::Test
     end
   end
 
+  def test_physical_copy_is_bound_to_unique_transaction_report_manifest_and_file_inodes
+    trial = Engine::SessionDisplayPhysicalTrial
+    host = trial.new
+    tx = File.join(@root, "physical-display-trial-20261129-1234-test")
+    Dir.mkdir(tx, 0o700)
+    app = File.join(tx, Engine::Pins.candidate_basename)
+    exe = File.join(app, "Contents/MacOS/CaptureServer")
+    FileUtils.mkdir_p(File.dirname(exe))
+    File.write(exe, "fixture")
+    report = File.join(tx, "phone-cycle.json")
+    copy = {"transaction" => tx, "transactionIdentity" => host.send(:file_identity, tx),
+            "appIdentity" => host.send(:file_identity, app), "executableIdentity" => host.send(:file_identity, exe),
+            "manifestSHA256" => "a" * 64}
+    assert_equal app, trial.trial_app!(@root, copy, report)
+    rejects(/outside its trial/) { trial.trial_app!(@root, copy, File.join(@root, "phone-cycle.json")) }
+    other = File.join(@root, "physical-display-trial-20261129-1235-test")
+    Dir.mkdir(other, 0o700)
+    rejects(/identity changed/) { trial.trial_app!(@root, copy.merge("transaction" => other), File.join(other,"phone-cycle.json")) }
+    rejects(/outside its trial/) { trial.trial_app!(@root, copy.merge("transaction" => File.join(@root,"sealed-host-capsule")), report) }
+    capsule = Struct.new(:payload).new({"candidateAppCopyManifestSHA256" => "b" * 64})
+    rejects(/manifest binding changed/) { trial.verify_trial_copy!(capsule, @root, copy, report, published: true) }
+    File.rename(exe, exe + ".old")
+    File.write(exe, "fixture")
+    rejects(/identity changed/) { trial.trial_app!(@root, copy, report) }
+  end
+
   def test_trial_plist_stays_on_native_volume_while_evidence_stays_on_artifact_volume
     host = Engine::SessionDisplayPhysicalTrial.new
     host.instance_variable_set(:@transaction, @root)

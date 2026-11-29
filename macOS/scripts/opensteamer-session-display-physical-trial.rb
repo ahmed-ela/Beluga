@@ -90,6 +90,45 @@ module OpenSteamerV91Cutover
       display
     end
 
+    def self.trial_app!(parent, copy, report_path)
+      tx = copy.fetch("transaction")
+      OpenSteamerHostSuccessor::Checks.artifact_path!(tx, "physical transaction")
+      Util.fail!("physical report is outside its trial") unless File.dirname(tx) == parent &&
+        File.basename(tx).match?(/\Aphysical-display-trial-[0-9]{8}-[0-9]+-[a-z0-9]+(?:-[0-9]+)?\z/) &&
+        report_path == File.join(tx, "phone-cycle.json") && File.realpath(tx) == tx
+      Util.directory!(tx, "physical transaction", owner: Process.euid, mode: 0o700)
+      app = File.join(tx, Pins.candidate_basename)
+      exe = File.join(app, "Contents/MacOS/CaptureServer")
+      {tx => "transactionIdentity", app => "appIdentity", exe => "executableIdentity"}.each do |path, key|
+        st = File.lstat(path)
+        Util.fail!("physical trial identity changed: #{key}") unless File.realpath(path) == path &&
+          [st.dev, st.ino, st.ftype] == copy.fetch(key)
+      end
+      app
+    end
+
+    def self.verify_trial_copy!(capsule, parent, copy, report_path, published:)
+      app = trial_app!(parent, copy, report_path)
+      digest = capsule.payload.fetch("candidateAppCopyManifestSHA256")
+      Util.fail!("physical trial copy manifest binding changed") unless copy.fetch("manifestSHA256") == digest
+      manifest = capsule.paths.fetch(:candidate_copy_manifest)
+      Util.exact_file!(manifest, digest, "sealed copy manifest", mode: 0o600, owner: Process.euid)
+      attrs = published ? CopyManifest.capture_published_root_xattrs!(app) : {}
+      CopyManifest.new(app, allowed_root_xattrs: attrs).verify!(manifest)
+      Util.exact_file!(File.join(app, "Contents/MacOS/CaptureServer"), capsule.payload.fetch("candidateExecutableSHA256"),
+                       "physical trial executable", mode: 0o755, owner: Process.euid)
+      if published
+        # The full original manifest includes every signature and signed byte.
+        # --installed-runtime is reserved for the canonical /Applications path.
+        Util.capture!("/usr/bin/codesign", "--verify", "--deep", "--strict", app)
+      else
+        verifier = File.join(capsule.root, "source", Pins.candidate_verifier_relative)
+        Util.capture!("/usr/bin/env", "OPENSTEAMER_EXPECTED_ARCHITECTURES=arm64", verifier,
+                      *Pins.candidate_verifier_flags, app, Pins.fetch(:TEAM_ID), capsule.paths.fetch(:reference))
+      end
+      trial_app!(parent, copy, report_path)
+    end
+
     def self.verify_promotion!(capsule)
       profile = Pins.contract
       path = File.join(File.dirname(profile.profile_path), RECEIPT)
@@ -98,16 +137,17 @@ module OpenSteamerV91Cutover
       Util.fail!("physical receipt is for a different candidate, profile, capsule, or predecessor") unless
         r["label"].is_a?(String) && r["label"].match?(/\Aorg\.example\.opensteamer\.session-display-trial-[a-f0-9-]{36}\z/) &&
         r["trialPID"].is_a?(Integer) && r["trialPID"].positive? &&
-        r["schema"] == "beluga.session-display-reversible-trial.v1" && r["restored"] == true &&
+        r["schema"] == "beluga.session-display-reversible-trial.v2" && r["restored"] == true &&
         r["profileSHA256"] == profile.profile_sha && r["payloadSHA256"] == Util.sha256(File.join(capsule.root, "v91-deployment-payload-manifest.json")) &&
         r["predecessorSHA256"] == Pins.fetch(:V90_EXECUTABLE_SHA256)
+      app = verify_trial_copy!(capsule, File.dirname(profile.profile_path), r.fetch("trialCopy"), r.fetch("report").fetch("path"), published: true)
       report = OpenSteamerHostSuccessor::Checks.file!(r.fetch("report"), "physical cycle", mode: 0o600)
       report_bytes = File.binread(report, 131_073)
       Util.fail!("physical report changed while reading") unless report_bytes.bytesize <= 131_072 &&
         Digest::SHA256.hexdigest(report_bytes) == r.fetch("report").fetch("sha256")
       cycle = JSON.parse(report_bytes, object_class: Util::DuplicateRejectingHash)
       verify_cycle!(cycle, profile.profile.fetch("candidate").fetch("executableSHA256"), r.fetch("label"), r.fetch("trialPID"), r.fetch("trialNonce"))
-      Util.fail!("physical evidence refers to another app") unless cycle["candidate_executable"] == File.join(capsule.paths.fetch(:candidate), "Contents/MacOS/CaptureServer")
+      Util.fail!("physical evidence refers to another app") unless cycle["candidate_executable"] == File.join(app, "Contents/MacOS/CaptureServer")
       true
     end
 
@@ -125,8 +165,13 @@ module OpenSteamerV91Cutover
       @job = "#{DOMAIN}/#{@label}"
       @trial_log = File.join(@transaction, "trial.stdout")
       @result_path = File.join(@transaction, "phone-cycle.json")
-      @candidate_app = capsule.paths.fetch(:candidate)
+      @candidate_app = File.join(@transaction, Pins.candidate_basename)
       @candidate_executable = File.join(@candidate_app, "Contents/MacOS/CaptureServer")
+      FileUtils.cp_r(capsule.paths.fetch(:candidate), @candidate_app, preserve: true)
+      @trial_copy = { "transaction" => @transaction, "transactionIdentity" => file_identity(@transaction),
+                      "appIdentity" => file_identity(@candidate_app), "executableIdentity" => file_identity(@candidate_executable),
+                      "manifestSHA256" => capsule.payload.fetch("candidateAppCopyManifestSHA256") }
+      self.class.verify_trial_copy!(capsule, @parent, @trial_copy, @result_path, published: false)
       prior = registration!(Pins.fetch(:LAUNCH_LABEL))
       @restore_plist = prior.fetch(:path)
       Util.fail!("unrecognized predecessor launch directory") unless
@@ -143,6 +188,7 @@ module OpenSteamerV91Cutover
         start_route_monitor!
         capsule.verify!
         verify_post_stop_evidence!(capsule)
+        self.class.verify_trial_copy!(capsule, @parent, @trial_copy, @result_path, published: false)
         @session = verify_live_v90!(@session)
         verify_native_launch_plist!
         route_monitor_clean!
@@ -222,9 +268,11 @@ module OpenSteamerV91Cutover
         end
       end
       if completed
+        capsule.verify!
+        self.class.verify_trial_copy!(capsule, @parent, @trial_copy, @result_path, published: true)
         assert_identity!(@result_path, verified_report_identity, "verified physical cycle")
         Util.exact_file!(@result_path, verified_report_sha, "original verified physical cycle", mode: 0o600, owner: Process.euid, links: 1)
-        proof = { "schema" => "beluga.session-display-reversible-trial.v1", "restored" => true,
+        proof = { "schema" => "beluga.session-display-reversible-trial.v2", "restored" => true, "trialCopy" => @trial_copy,
                   "profileSHA256" => Pins.contract.profile_sha, "payloadSHA256" => Util.sha256(File.join(capsule.root, "v91-deployment-payload-manifest.json")),
                   "predecessorSHA256" => Pins.fetch(:V90_EXECUTABLE_SHA256), "label" => @label, "trialPID" => @trial_pid, "trialNonce" => @trial_nonce,
                   "report" => { "path" => @result_path, "sha256" => verified_report_sha } }
