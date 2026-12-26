@@ -66,7 +66,7 @@ final class WorldwideScreenFormatRenegotiationSupersessionTests: XCTestCase {
         let retry = try sourceSlice(
             in: source,
             after: "    private func startScreenCaptureWithDisplayModeRetries(",
-            before: "    private nonisolated static func isDisplayModeChangedDuringScreenStart("
+            before: "    nonisolated static func canRetryScreenCaptureStart("
         )
         let entryCheck = try XCTUnwrap(
             retry.range(of: "guard screenCaptureStartupOwnerIsCurrent(owner) else")
@@ -108,6 +108,17 @@ final class WorldwideScreenFormatRenegotiationSupersessionTests: XCTestCase {
             )
         )
 
+        let beforeSleep = retry[postStartCheck.upperBound..<retrySleep.lowerBound]
+        let afterSleep = retry[postSleepCheck.upperBound..<recursiveStart.lowerBound]
+        XCTAssertTrue(beforeSleep.contains("Self.canRetryScreenCaptureStart("))
+        for check in [beforeSleep, afterSleep] {
+            XCTAssertTrue(check.contains("captureSource == nil"))
+            XCTAssertTrue(check.contains("transportAllowsCapture"))
+            XCTAssertTrue(check.contains("canRetry() else"))
+        }
+        XCTAssertTrue(
+            retry[recursiveStart.upperBound..<recursiveOwner.lowerBound].contains("remainingRetries: remainingRetries - 1")
+        )
         XCTAssertLessThan(entryCheck.lowerBound, nativeStart.lowerBound)
         XCTAssertLessThan(nativeStart.lowerBound, postStartCheck.lowerBound)
         XCTAssertLessThan(postStartCheck.lowerBound, retrySleep.lowerBound)

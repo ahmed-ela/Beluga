@@ -1,8 +1,51 @@
+import CaptureCore
 import VirtualDisplayCore
 import XCTest
 @testable import CaptureServer
 
 final class PhoneSessionDesktopTests: XCTestCase {
+    func testModeProbeRetryRequiresTheSameLivePrimaryDisplay() async throws {
+        let session = UUID()
+        let failure = ScreenVideoDisplayModeSubprocessResolverError.probeFailed(64)
+        let requirement = ScreenVideoDisplayRequirement(
+            vendorID: 0x6F73, productID: 0x1718, serialNumber: 1, requiresSoleMainDisplay: true
+        )
+        let lifetime = DisplayLifetime()
+        let desktop = PhoneSessionDesktop {
+            .init(target: .init(displayID: 64, requirement: requirement),
+                  isAlive: { lifetime.isAlive }, waitUntilShareable: {}, restore: { true })
+        }
+        func retry(
+            _ error: any Error,
+            replacing id: UInt32? = 64,
+            profile: WorldwideScreenServiceFeatureProfile = .fullPrimary,
+            budget: Int = 1
+        ) -> Bool {
+            WorldwideScreenService.canRetryScreenCaptureStart(
+                error, remainingRetries: budget, replacing: id,
+                profile: profile, desktop: desktop, session: session
+            )
+        }
+        XCTAssertFalse(retry(failure))
+        try await desktop.acquire(for: session)
+        XCTAssertTrue(retry(failure))
+        XCTAssertFalse(desktop.ownsLivePrimaryDisplay(64, for: UUID()))
+        XCTAssertFalse(retry(failure, replacing: nil))
+        XCTAssertFalse(retry(failure, replacing: 65))
+        XCTAssertFalse(retry(failure, profile: .secondaryTest))
+        XCTAssertFalse(retry(failure, budget: 0))
+        XCTAssertFalse(retry(ScreenVideoDisplayModeSubprocessResolverError.probeFailed(65), replacing: 65))
+        XCTAssertFalse(retry(ScreenVideoDisplayModeSubprocessResolverError.snapshotUnavailable(64)))
+        XCTAssertFalse(retry(ScreenVideoDisplayModeSubprocessResolverError.executableUnavailable))
+        XCTAssertFalse(retry(CancellationError()))
+        let modeChange = ScreenVideoCaptureError.displayModeChangedDuringStart(64)
+        XCTAssertTrue(retry(modeChange, replacing: nil, profile: .secondaryTest))
+        XCTAssertFalse(retry(modeChange, budget: 0))
+        lifetime.retire()
+        XCTAssertFalse(retry(failure))
+        _ = await desktop.release(for: session)
+    }
+
     func testLandscapeAtStartupAndDisconnectAndPortraitOnBothConnections() async throws {
         let recorder = DisplayRecorder()
         let desktop = PhoneSessionDesktop(create: recorder.create)
@@ -12,6 +55,7 @@ final class PhoneSessionDesktopTests: XCTestCase {
         XCTAssertEqual(recorder.history, [])
         try await desktop.acquire(for: first)
         XCTAssertEqual(try desktop.captureTarget(primary: first, secondary: nil).displayID, 1)
+        XCTAssertFalse(desktop.ownsLivePrimaryDisplay(1, for: first))
         XCTAssertThrowsError(try desktop.captureTarget(primary: next, secondary: nil))
         XCTAssertEqual(try desktop.captureTarget(primary: nil, secondary: nil).displayID, 1)
         let firstRestored = await desktop.release(for: first)
@@ -115,6 +159,7 @@ final class PhoneSessionDesktopTests: XCTestCase {
         let session = UUID()
         try await desktop.acquire(for: session)
         XCTAssertNil(try desktop.captureTarget(primary: session, secondary: nil).displayID)
+        XCTAssertFalse(desktop.ownsLivePrimaryDisplay(64, for: session))
         let restored = await desktop.release(for: session)
         XCTAssertTrue(restored)
     }
@@ -183,4 +228,11 @@ private final class DisplayRecorder: @unchecked Sendable {
             }
         })
     }
+}
+
+private final class DisplayLifetime: @unchecked Sendable {
+    private let lock = NSLock()
+    private var active = true
+    var isAlive: Bool { lock.withLock { active } }
+    func retire() { lock.withLock { active = false } }
 }

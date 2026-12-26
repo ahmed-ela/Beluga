@@ -7097,7 +7097,7 @@ actor WorldwideScreenService {
         return transportError == .controlAuthorizationRevoked
     }
 
-    /// Retries a startup whose observer proves that Display Settings changed mode mid-flight.
+    /// Retry only while the same Show owns startup and the failed source has fully drained.
     private func startScreenCaptureWithDisplayModeRetries(
         requiredDisplayID: UInt32? = nil,
         remainingRetries: Int = maximumDisplayModeStartupRetries,
@@ -7120,21 +7120,25 @@ actor WorldwideScreenService {
             }
             return authorization
         } catch {
-            guard remainingRetries > 0,
-                  Self.isDisplayModeChangedDuringScreenStart(error),
-                  captureSource == nil,
-                  transportAllowsCapture else {
+            func canRetry() -> Bool {
+                Self.canRetryScreenCaptureStart(
+                    error, remainingRetries: remainingRetries, replacing: requiredDisplayID,
+                    profile: featureProfile, desktop: phoneDesktop, session: desktopSessionID
+                )
+            }
+            guard screenCaptureStartupOwnerIsCurrent(owner),
+                  captureSource == nil, transportAllowsCapture, canRetry() else {
                 throw error
             }
-            logger.info("Retrying worldwide screen startup after another display mode change")
-            // Let ScreenCaptureKit's filter snapshot catch up with the already-notified
-            // CoreGraphics mode. The bounded, throwing sleep preserves cancellation semantics.
+            logger.info("Retrying worldwide screen startup while the display mode settles")
+            // Wait for WindowServer and ScreenCaptureKit to agree, then recheck ownership.
             try await Task.sleep(for: .milliseconds(125))
             guard screenCaptureStartupOwnerIsCurrent(owner),
                   captureSource == nil,
                   transportAllowsCapture else {
                 throw CancellationError()
             }
+            guard canRetry() else { throw error }
             return try await startScreenCaptureWithDisplayModeRetries(
                 requiredDisplayID: requiredDisplayID,
                 remainingRetries: remainingRetries - 1,
@@ -7157,14 +7161,26 @@ actor WorldwideScreenService {
         )
     }
 
-    private nonisolated static func isDisplayModeChangedDuringScreenStart(
-        _ error: any Error
+    nonisolated static func canRetryScreenCaptureStart(
+        _ error: any Error,
+        remainingRetries: Int,
+        replacing displayID: UInt32?,
+        profile: WorldwideScreenServiceFeatureProfile,
+        desktop: PhoneSessionDesktop?,
+        session: UUID
     ) -> Bool {
-        guard let captureError = error as? ScreenVideoCaptureError else { return false }
-        if case .displayModeChangedDuringStart = captureError {
+        guard remainingRetries > 0 else { return false }
+        if let captureError = error as? ScreenVideoCaptureError,
+           case .displayModeChangedDuringStart = captureError {
             return true
         }
-        return false
+        // A fresh probe can fail while WindowServer switches modes. Only rebuild the
+        // already acknowledged phone display. Each attempt still needs a fresh identity,
+        // mode and first frame before it may forward video or input.
+        guard profile == .fullPrimary, let displayID, let desktop,
+              let failure = error as? ScreenVideoDisplayModeSubprocessResolverError,
+              failure == .probeFailed(displayID) else { return false }
+        return desktop.ownsLivePrimaryDisplay(displayID, for: session)
     }
 
     /// Starts ScreenCaptureKit behind a revocable WebRTC control authorization.

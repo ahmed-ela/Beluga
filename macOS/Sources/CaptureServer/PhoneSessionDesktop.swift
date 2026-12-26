@@ -125,6 +125,15 @@ final class PhoneSessionDesktop: @unchecked Sendable {
         }
     }
 
+    func ownsLivePrimaryDisplay(_ displayID: UInt32, for session: UUID) -> Bool {
+        lock.withLock {
+            guard phase == .connected(session), let owner,
+                  owner.target.displayID == displayID,
+                  owner.target.requirement?.requiresSoleMainDisplay == true else { return false }
+            return owner.isAlive()
+        }
+    }
+
     func waitForCaptureTarget(for session: UUID) async throws {
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: .seconds(2))

@@ -56,6 +56,88 @@ final class WorldwideScreenSampleSinkTests: XCTestCase {
         XCTAssertEqual(geometryUpdater.currentGeometry, currentGeometry)
     }
 
+    func testPortraitSwitchSurvivesFailedFreshProbeAndRequiresNewSurface() async throws {
+        let requirement = ScreenVideoDisplayRequirement(
+            vendorID: 0x6F73, productID: 0x1718, serialNumber: 1, requiresSoleMainDisplay: true
+        )
+        let session = UUID()
+        let desktop = PhoneSessionDesktop {
+            .init(target: .init(displayID: 64, requirement: requirement),
+                  isAlive: { true }, waitUntilShareable: {}, restore: { true })
+        }
+        try await desktop.acquire(for: session)
+        let capturer = RecordingScreenFrameCapturer()
+        func sink() -> WorldwideScreenSampleSink {
+            WorldwideScreenSampleSink(
+                capturer: capturer,
+                remoteInputController: MacRemoteInputController(allowRemoteControl: false),
+                didRequireCaptureFormatRenegotiation: { _ in }, didStop: { _, _ in }
+            )
+        }
+        let old = sink()
+        let previous = try XCTUnwrap(old.beginForwarding(
+            expectedFrameDimensions: .init(width: 900, height: 1_600)
+        ))
+        let oldFrame = try makeImageSample(width: 900, height: 1_600)
+        let oldGeometry = try XCTUnwrap(ScreenVideoFrameGeometry(
+            surfaceWidth: 900, surfaceHeight: 1_600,
+            contentRect: CGRect(x: 0, y: 0, width: 900, height: 1_600), contentScale: 1, scaleFactor: 1
+        ))
+        old.consumeScreenVideoSample(oldFrame, frameGeometry: oldGeometry)
+        XCTAssertTrue(old.commitForwardingStartup(authorizedBy: previous))
+        old.displayModeDidChange()
+        XCTAssertFalse(previous.isValid)
+
+        let helper = URL(fileURLWithPath: "/bin/sh")
+        let stalled = ScreenVideoDisplayModeSubprocessResolver(executableURL: helper) { url, _, _ in
+            ScreenVideoDisplayModeSubprocessResolver.runBoundedProcess(
+                executableURL: url, arguments: ["-c", "exec /bin/sleep 2"], timeout: 0.05
+            )
+        }
+        do {
+            _ = try await stalled.resolve(64, displayRequirement: requirement)
+            XCTFail("An unconfirmed framebuffer became usable")
+        } catch {
+            guard WorldwideScreenService.canRetryScreenCaptureStart(
+                error, remainingRetries: 1, replacing: 64,
+                profile: .fullPrimary, desktop: desktop, session: session
+            ) else {
+                return XCTFail("The current iPhone display must survive a transient mode probe failure")
+            }
+        }
+        let target = try desktop.captureTarget(primary: session, secondary: nil)
+        let ready = ScreenVideoDisplayModeSubprocessResolver(executableURL: helper) { url, arguments, _ in
+            XCTAssertEqual(arguments, ScreenVideoDisplayModeProbeRequest.arguments(
+                displayID: 64, displayRequirement: requirement
+            ))
+            return ScreenVideoDisplayModeSubprocessResolver.runBoundedProcess(
+                executableURL: url, arguments: ["-c", "echo opensteamer-display-mode-v1 64 810 1440 810 1440"],
+                timeout: 1
+            )
+        }
+        let mode = try await ready.resolve(try XCTUnwrap(target.displayID), displayRequirement: target.requirement)
+        let dimensions = try ScreenVideoOutputPolicy.outputDimensions(source: mode.pixelDimensions, maximumWidth: 1_920)
+        XCTAssertEqual(dimensions, .init(width: 810, height: 1_440))
+        let replacement = sink()
+        let current = try XCTUnwrap(replacement.beginForwarding(
+            expectedFrameDimensions: dimensions, expectedScaleFactor: 1, expectedContentScale: 1
+        ))
+        old.consumeScreenVideoSample(oldFrame, frameGeometry: oldGeometry)
+        XCTAssertFalse(replacement.commitForwardingStartup(authorizedBy: current))
+        XCTAssertEqual(capturer.captureCount, 1)
+        let selected = try XCTUnwrap(ScreenVideoFrameGeometry(
+            surfaceWidth: 810, surfaceHeight: 1_440,
+            contentRect: CGRect(x: 0, y: 0, width: 810, height: 1_440), contentScale: 1, scaleFactor: 1
+        ))
+        replacement.consumeScreenVideoSample(try makeImageSample(width: 810, height: 1_440), frameGeometry: selected)
+        XCTAssertTrue(replacement.commitForwardingStartup(authorizedBy: current))
+        XCTAssertEqual(replacement.remoteInputStartupGeometry(authorizedBy: current), selected)
+        XCTAssertEqual(capturer.captureCount, 2)
+        replacement.stopForwarding()
+        _ = await desktop.release(for: session)
+        XCTAssertFalse(desktop.ownsLivePrimaryDisplay(64, for: session))
+    }
+
     func testExpectedStartupSurfaceMustBeRenderedBeforeForwardingCanCommit() throws {
         let capturer = RecordingScreenFrameCapturer()
         let sink = WorldwideScreenSampleSink(
