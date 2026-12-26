@@ -5,7 +5,7 @@ set -euo pipefail
 umask 077
 
 readonly SCRIPT_NAME='run-opensteamer-host-v91-cutover'
-readonly ARTIFACT_ROOT='/Users/ahmed/Documents/Codex/BelugaHostReleases'
+readonly ARTIFACT_ROOT='/Users/ahmed/Library/Developer/BelugaHostReleases'
 readonly TOOLING_ROOT="${ARTIFACT_ROOT}/source"
 readonly DATA_DEVICE=$(/usr/bin/stat -f '%d' /System/Volumes/Data)
 typeset TOOLING_BRANCH='fix/screen-quality-small-step'
@@ -19,7 +19,7 @@ readonly ASSEMBLER_BASENAME='assemble-v91-sealed-host-oracle-capsule.sh'
 readonly PREPARER_BASENAME='prepare-v91-sealed-host-oracle-handoff.sh'
 readonly READINESS_BASENAME='verify-v91-secondary-viewer-readiness.sh'
 readonly V90_BUNDLE_VERIFIER_BASENAME='verify-mac-host-bundle.sh'
-readonly CONTROLLER_SHA256='bbbfc758bc3cb0befbdcd1f3a9370cfb055ef34286df765966cbb8f248dee5d1'
+readonly CONTROLLER_SHA256='4336a931a3b55980bf0ec69bd4efcda0e109981553cf4d76b5abbf3512fb4c2b'
 readonly MONITOR_SHA256='b7ffc3c939ff2b19d1f85305335b3363555a967a76b38b034db377209f88bf86'
 readonly V90_BUNDLE_VERIFIER_SHA256='02a348a88d25b76ab95d45620d823339212bb53ee0f39bfb3a52f04240d3d745'
 readonly RUBY='/usr/bin/ruby'

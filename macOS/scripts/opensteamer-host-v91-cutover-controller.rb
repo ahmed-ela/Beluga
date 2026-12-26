@@ -109,7 +109,7 @@ module OpenSteamerV91Cutover
     SOURCE_UPSTREAM = "origin/fix/screen-quality-small-step"
     SOURCE_COMMIT = "0af3846c4c9c81411e87d6ab997fac55dddc1e5d"
     SOURCE_TREE = "d820ce85893abafabecde33735763d5082bc31d3"
-    ARTIFACT_ROOT = File.expand_path("~/Documents/Codex/BelugaHostReleases").freeze
+    ARTIFACT_ROOT = File.expand_path("~/Library/Developer/BelugaHostReleases").freeze
     TOOLING_ROOT = File.join(ARTIFACT_ROOT, "source").freeze
     TOOLING_REMOTE_URL = "https://github.com/ahmed-ela/Beluga.git"
     TOOLING_FILES = {
