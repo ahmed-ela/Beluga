@@ -105,10 +105,47 @@ final class PhoneSessionDesktopTests: XCTestCase {
         XCTAssertNil(try PhoneSessionDesktopProbe.configuration(from: "existing"))
         XCTAssertThrowsError(try PhoneSessionDesktopProbe.configuration(from: ""))
         XCTAssertThrowsError(try PhoneSessionDesktopProbe.configuration(from: "headless 0 0 1920 1080 1920 1080"))
-        let output = "headless " + String(0x756E6B6E) + " " + String(0x76697274) + " 1920 1080 1920 1080"
-        let configuration = try XCTUnwrap(PhoneSessionDesktopProbe.configuration(from: output))
-        XCTAssertEqual(configuration.requiredResolvedModes.first?.pixelHeight, 1920)
-        XCTAssertEqual(configuration.restoredDesktopMode?.pixelWidth, 1920)
+    }
+
+    func testNewPhoneSessionsStartAt810AndKeepTheOtherPortraitChoices() throws {
+        let configuration = try headlessConfiguration()
+        let start = VirtualDisplayResolvedMode(
+            logicalWidth: 810, logicalHeight: 1_440, pixelWidth: 810, pixelHeight: 1_440
+        )
+        XCTAssertEqual(configuration.requiredResolvedModes.first, start)
+        XCTAssertEqual(configuration.requiredResolvedModes.filter { $0 == start }.count, 1)
+        XCTAssertTrue(configuration.requiredResolvedModes.contains(
+            .init(logicalWidth: 1_080, logicalHeight: 1_920, pixelWidth: 1_080, pixelHeight: 1_920)
+        ))
+        XCTAssertEqual(configuration.modes.first, .init(logicalWidth: 810, logicalHeight: 1_440))
+        let choices: [VirtualDisplayMode] = [
+            .init(logicalWidth: 1_080, logicalHeight: 1_920),
+            .init(logicalWidth: 900, logicalHeight: 1_600),
+            .init(logicalWidth: 810, logicalHeight: 1_440),
+            .init(logicalWidth: 720, logicalHeight: 1_280),
+            .init(logicalWidth: 540, logicalHeight: 960),
+            .init(logicalWidth: 1_206, logicalHeight: 2_622),
+            .init(logicalWidth: 1_080, logicalHeight: 2_340),
+            .init(logicalWidth: 828, logicalHeight: 1_792),
+            .init(logicalWidth: 750, logicalHeight: 1_334),
+        ]
+        XCTAssertEqual(Set(configuration.modes), Set(choices))
+        XCTAssertEqual(configuration.modes.count, choices.count)
+        XCTAssertEqual(PhoneSessionDisplayOwnerProcess.arguments(for: configuration),
+                       [PhoneSessionDisplayOwnerProcess.flag, "1920", "1080", "1920", "1080"])
+    }
+
+    func testPhoneDefaultIsIndependentOfTheDesktopRestoredOnDisconnect() throws {
+        for original in ["1920 1080 1920 1080", "1080 1920 1080 1920", "540 960 1080 1920",
+                         "810 1440 810 1440", "900 1600 900 1600"] {
+            let output = "headless " + String(0x756E6B6E) + " " + String(0x76697274) + " " + original
+            let configuration = try XCTUnwrap(PhoneSessionDesktopProbe.configuration(from: output))
+            XCTAssertEqual(configuration.requiredResolvedModes.first,
+                           .init(logicalWidth: 810, logicalHeight: 1_440, pixelWidth: 810, pixelHeight: 1_440))
+            XCTAssertEqual(PhoneSessionDisplayOwnerProcess.arguments(for: configuration)
+                .dropFirst().joined(separator: " "), original)
+            XCTAssertNoThrow(try configuration.validate())
+        }
     }
 
     func testEachSessionKeepsItsOwnProcessUntilDisconnect() throws {

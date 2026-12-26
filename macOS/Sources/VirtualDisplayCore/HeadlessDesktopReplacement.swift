@@ -268,7 +268,8 @@ public enum HeadlessDesktopReplacement {
         logicalWidth: Int,
         logicalHeight: Int,
         pixelWidth: Int,
-        pixelHeight: Int
+        pixelHeight: Int,
+        forPhoneSession: Bool = false
     ) throws -> VirtualDisplayConfiguration? {
         guard vendorID == appleHeadlessVendorID,
             productID == appleHeadlessProductID
@@ -311,7 +312,7 @@ public enum HeadlessDesktopReplacement {
         let canPreserveCurrentModeInPortraitDisplay = currentPixelHeight > currentPixelWidth
             && currentPixelWidth <= maximumWidth
             && currentPixelHeight <= maximumHeight
-        let initialResolvedMode = canPreserveCurrentModeInPortraitDisplay
+        let baseMode = canPreserveCurrentModeInPortraitDisplay
             ? restoredDesktopMode
             : VirtualDisplayResolvedMode(
                 logicalWidth: 1_080,
@@ -319,8 +320,13 @@ public enum HeadlessDesktopReplacement {
                 pixelWidth: 1_080,
                 pixelHeight: 1_920
             )
-        let initialPixelWidth = initialResolvedMode.pixelWidth
-        let initialPixelHeight = initialResolvedMode.pixelHeight
+        // The first required mode is selected at registration. Keep the other choices
+        // relative to the original canvas so a smaller default does not rescale the menu.
+        let initialMode = forPhoneSession
+            ? VirtualDisplayResolvedMode(
+                logicalWidth: 810, logicalHeight: 1_440, pixelWidth: 810, pixelHeight: 1_440
+            )
+            : baseMode
         let fractions: [(numerator: UInt32, denominator: UInt32)] = [
             (1, 1),
             (5, 6),
@@ -333,10 +339,7 @@ public enum HeadlessDesktopReplacement {
         // WindowServer choose a landscape mode family and omit required phone-shaped mappings.
         // The original desktop mapping is kept separately for exact teardown verification.
         var modes: [VirtualDisplayMode] = [
-            .init(
-                logicalWidth: initialPixelWidth,
-                logicalHeight: initialPixelHeight
-            ),
+            .init(logicalWidth: initialMode.pixelWidth, logicalHeight: initialMode.pixelHeight),
             .init(logicalWidth: 1_206, logicalHeight: 2_622),
             .init(logicalWidth: 1_080, logicalHeight: 2_340),
             .init(logicalWidth: 828, logicalHeight: 1_792),
@@ -350,11 +353,11 @@ public enum HeadlessDesktopReplacement {
         for fraction in fractions {
             guard
                 let width = UInt32(
-                    exactly: UInt64(initialPixelWidth) * UInt64(fraction.numerator)
+                    exactly: UInt64(baseMode.pixelWidth) * UInt64(fraction.numerator)
                         / UInt64(fraction.denominator)
                 ),
                 let height = UInt32(
-                    exactly: UInt64(initialPixelHeight) * UInt64(fraction.numerator)
+                    exactly: UInt64(baseMode.pixelHeight) * UInt64(fraction.numerator)
                         / UInt64(fraction.denominator)
                 )
             else {
@@ -367,7 +370,8 @@ public enum HeadlessDesktopReplacement {
         }
 
         var requiredResolvedModes: [VirtualDisplayResolvedMode] = [
-            initialResolvedMode,
+            initialMode,
+            baseMode,
             .init(
                 logicalWidth: 603,
                 logicalHeight: 1_311,

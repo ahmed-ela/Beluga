@@ -210,7 +210,7 @@ class HostSuccessorContractTest < Minitest::Test
     landscape = {"id" => 1, "active" => true, "main" => true, "vendor" => 0x756e6b6e,
                  "product" => 0x76697274, "serial" => 0, "logical" => [1920, 1080], "pixels" => [1920, 1080]}
     portrait = landscape.merge("id" => 2, "vendor" => 0x6f73, "product" => 0x1718, "serial" => 1,
-                               "logical" => [1080, 1920], "pixels" => [1080, 1920])
+                               "logical" => [810, 1440], "pixels" => [810, 1440])
     initial = {"display" => [landscape], "audio_routes" => routes, "display_owner_pids" => []}
     steps = [true, false, true, false].map.with_index do |connected, index|
       before, after = connected ? [trial::CONNECT, trial::DISCONNECT] : [trial::DISCONNECT, trial::CONNECT]
@@ -233,7 +233,9 @@ class HostSuccessorContractTest < Minitest::Test
        ->(r) { r["steps"].pop }, ->(r) { r["steps"][2]["display_owner_pids"] = [200] },
        ->(r) { r["initial"]["display_owner_pids"] = [234] }, ->(r) { r["screen_presentation"]["hidden"]["display_owner_pids"] = [199] }, ->(r) { r["steps"][2]["evidence_after_action"]["control_open"] = false },
        ->(r) { r["steps"][3]["display"][0]["product"] = 0x1718 }, ->(r) { r["initial"]["audio_routes"]["input"]["uid_hash"] = "f" * 64 },
-       ->(r) { r["steps"][1]["display"][0]["pixels"] = [1080, 1920] }, ->(r) { r["screen_presentation"]["capture_stopped"] = false },
+       ->(r) { r["steps"][0]["display"][0]["logical"] = [1080, 1920] },
+       ->(r) { r["steps"][2]["display"][0]["pixels"] = [1080, 1920] },
+       ->(r) { r["steps"][1]["display"][0]["pixels"] = [810, 1440] }, ->(r) { r["screen_presentation"]["capture_stopped"] = false },
        ->(r) { r["screen_presentation"]["host_diagnostics"][1]["decoded"] = 1 },
        ->(r) { r["screen_presentation"]["device_center_samples"] = [colors[1]] * 4 }].each do |mutate|
         copy = JSON.parse(JSON.generate(record))

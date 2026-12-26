@@ -245,7 +245,7 @@ enum PhoneSessionDesktopProbe {
               let pixelsWide = Int(fields[5]), let pixelsHigh = Int(fields[6]),
               let configuration = try HeadlessDesktopReplacement.makeConfiguration(
                   vendorID: vendor, productID: product, logicalWidth: width, logicalHeight: height,
-                  pixelWidth: pixelsWide, pixelHeight: pixelsHigh
+                  pixelWidth: pixelsWide, pixelHeight: pixelsHigh, forPhoneSession: true
               ) else { throw HeadlessDesktopReplacementError.displayEnumerationFailed }
         return configuration
     }

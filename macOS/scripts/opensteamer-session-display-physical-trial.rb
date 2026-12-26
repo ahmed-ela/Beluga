@@ -136,7 +136,7 @@ module OpenSteamerV91Cutover
         displays.is_a?(Array) && displays.size == 1 && displays.first.is_a?(Hash) &&
         displays.first["main"] == true && displays.first["active"] == true
       display = displays.first
-      dimensions = connected ? [1080, 1920] : [1920, 1080]
+      dimensions = connected ? [810, 1440] : [1920, 1080]
       identity = connected ? [0x6f73, 0x1718] : [0x756e6b6e, 0x76697274]
       Util.fail!("physical display geometry or identity differs") unless
         display["logical"] == dimensions && display["pixels"] == dimensions &&
