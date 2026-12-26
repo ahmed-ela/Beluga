@@ -5,10 +5,12 @@ set -euo pipefail
 umask 077
 
 readonly SCRIPT_NAME='run-opensteamer-host-v91-cutover'
-readonly TOOLING_ROOT='/Volumes/t7/beluga-quality-step.idpzQO/source'
+readonly ARTIFACT_ROOT='/Users/ahmed/Documents/Codex/BelugaHostReleases'
+readonly TOOLING_ROOT="${ARTIFACT_ROOT}/source"
+readonly DATA_DEVICE=$(/usr/bin/stat -f '%d' /System/Volumes/Data)
 typeset TOOLING_BRANCH='fix/screen-quality-small-step'
 typeset TOOLING_UPSTREAM='origin/fix/screen-quality-small-step'
-readonly TOOLING_REMOTE_URL='https://github.com/ahmedelami/opensteamer.git'
+readonly TOOLING_REMOTE_URL='https://github.com/ahmed-ela/Beluga.git'
 readonly EXPECTED_SCRIPT_DIRECTORY="${TOOLING_ROOT}/macOS/scripts"
 readonly LAUNCHER_BASENAME='run-opensteamer-host-v91-cutover.sh'
 readonly CONTROLLER_BASENAME='opensteamer-host-v91-cutover-controller.rb'
@@ -17,23 +19,23 @@ readonly ASSEMBLER_BASENAME='assemble-v91-sealed-host-oracle-capsule.sh'
 readonly PREPARER_BASENAME='prepare-v91-sealed-host-oracle-handoff.sh'
 readonly READINESS_BASENAME='verify-v91-secondary-viewer-readiness.sh'
 readonly V90_BUNDLE_VERIFIER_BASENAME='verify-mac-host-bundle.sh'
-readonly CONTROLLER_SHA256='a7ebf3522d25c2784b0088091b9611a8e2eeacae10bed6268601e9805879f7a2'
+readonly CONTROLLER_SHA256='bbbfc758bc3cb0befbdcd1f3a9370cfb055ef34286df765966cbb8f248dee5d1'
 readonly MONITOR_SHA256='b7ffc3c939ff2b19d1f85305335b3363555a967a76b38b034db377209f88bf86'
 readonly V90_BUNDLE_VERIFIER_SHA256='02a348a88d25b76ab95d45620d823339212bb53ee0f39bfb3a52f04240d3d745'
 readonly RUBY='/usr/bin/ruby'
 readonly RUBY_SHA256='9d6ff3e289c7d908e3c785e0bedd6692d1d6a3377965c88c04d847104b7c892c'
-readonly SWIFTC='/Volumes/t7/opensteamer-space-recovery-20260804/nonrepo/Xcode-26.6.0.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc'
+readonly SWIFTC='/Library/Developer/CommandLineTools/usr/bin/swiftc'
 readonly SWIFTC_TARGET='swift-frontend'
-readonly SWIFTC_SHA256='2ed38571e92c0283091838c1649e27650ad9c99950288e883c7b2dc6c4ce89fb'
-readonly SWIFTC_IDENTITY='16777240:15755469'
-readonly MACOS_SDK='/Volumes/t7/opensteamer-space-recovery-20260804/nonrepo/Xcode-26.6.0.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.5.sdk'
-readonly MACOS_SDK_TARGET='MacOSX.sdk'
-readonly MACOS_SDK_IDENTITY='16777240:15672618'
+readonly SWIFTC_SHA256='f0bce5c648dcd580f0016ebd49c7a4db1cd501fe2b357b75e60dbe5667851e1e'
+readonly SWIFTC_IDENTITY="${DATA_DEVICE}:7277952"
+readonly MACOS_SDK='/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk'
+readonly MACOS_SDK_TARGET='MacOSX26.5.sdk'
+readonly MACOS_SDK_IDENTITY="${DATA_DEVICE}:7281185"
 readonly MACOS_SDK_SETTINGS_SHA256='f8d005f09381389167f9e0aeaa169bc9e7dff162ef22ca2fd8e98df7ff1acafe'
 readonly APPROVED_PREDECESSOR_REFERENCE_SHA256='553892526e1f9de1e6d67b5556b3c2c008d9b48bbd553eb799c2260ee184ac66'
 readonly LAUNCHER_ATTESTATION='opensteamer-v91-pinned-launcher-v1'
-readonly SUCCESSOR_INPUTS_SHA256='22dd757c4465118b2129275134ac136b4a0e8869190d5f90892e4dfe81cc39e0'
-readonly SUCCESSOR_CONTRACT_SHA256='c5ad477e65940f7c060b7d0eb2ec185855ebc51a90a02238165323e60b2d3dd1'
+readonly SUCCESSOR_INPUTS_SHA256='58f523daf6789119f7a1ecb7091230617b62018fd9a6142e1fec1ee7b2ced539'
+readonly SUCCESSOR_CONTRACT_SHA256='c163bab42edd9a5c0570f1724b39fbd77e3f2019b9895b3ecb5c4b776c906eaa'
 readonly SESSION_DISPLAY_TRIAL_SHA256='60092827fecee7167f3646a317fab89de758a630ac3bfd6cdbc16a4341c395ab'
 readonly SUCCESSOR_IMPORTER_SHA256='bb7d70ad42388627d7680dc85a06136c3cd32f420da27bf120cad28a95556e3c'
 
@@ -177,6 +179,9 @@ readonly CONTROLLER="${SCRIPT_DIRECTORY}/${CONTROLLER_BASENAME}"
 readonly MONITOR="${SCRIPT_DIRECTORY}/${MONITOR_BASENAME}"
 readonly V90_BUNDLE_VERIFIER="${SCRIPT_DIRECTORY}/${V90_BUNDLE_VERIFIER_BASENAME}"
 
+[[ "${ARTIFACT_ROOT:A}" == "$ARTIFACT_ROOT" && "$(/usr/bin/stat -f '%d' "$ARTIFACT_ROOT")" == "$DATA_DEVICE" ]] \
+    || fail 'artifact root is not on the internal data volume'
+verify_directory_metadata "$ARTIFACT_ROOT" 501 700 0 'private internal artifact root'
 verify_regular_metadata "$LAUNCHER" 501 755 0 'V91 launcher'
 
 verify_regular_file "$CONTROLLER" "$CONTROLLER_SHA256" 501 644 0 'controller source'
@@ -189,7 +194,8 @@ verify_regular_file "$RUBY" "$RUBY_SHA256" 0 555 524320 'system Ruby'
 [[ -L "$SWIFTC" && "$(/usr/bin/readlink "$SWIFTC")" == "$SWIFTC_TARGET" ]] \
     || fail 'pinned swiftc link changed'
 readonly SWIFTC_REAL=${SWIFTC:A}
-verify_regular_file "$SWIFTC_REAL" "$SWIFTC_SHA256" 501 755 0 'swiftc executable'
+verify_regular_file "$SWIFTC_REAL" "$SWIFTC_SHA256" 0 755 32 'swiftc executable'
+/usr/bin/codesign --verify --strict -R='anchor apple' "$SWIFTC_REAL" || fail 'invalid Apple compiler signature'
 [[ "$(/usr/bin/stat -f '%d:%i' "$SWIFTC_REAL")" == "$SWIFTC_IDENTITY" ]] \
     || fail 'swiftc filesystem identity changed'
 
@@ -198,11 +204,11 @@ verify_regular_file "$SWIFTC_REAL" "$SWIFTC_SHA256" 501 755 0 'swiftc executable
 readonly MACOS_SDK_REAL=${MACOS_SDK:A}
 [[ -d "$MACOS_SDK_REAL" && ! -L "$MACOS_SDK_REAL" \
     && "$(/usr/bin/stat -f '%u:%Lp:%d:%i:%f' "$MACOS_SDK_REAL")" \
-        == "501:755:${MACOS_SDK_IDENTITY}:0" ]] \
+        == "0:755:${MACOS_SDK_IDENTITY}:0" ]] \
     || fail 'pinned macOS SDK identity changed'
 assert_no_acl_or_xattrs "$MACOS_SDK_REAL" 'macOS SDK'
 verify_regular_file \
-    "${MACOS_SDK}/SDKSettings.json" "$MACOS_SDK_SETTINGS_SHA256" 501 644 0 \
+    "${MACOS_SDK}/SDKSettings.json" "$MACOS_SDK_SETTINGS_SHA256" 0 644 0 \
     'macOS SDK settings'
 
 (( $# >= 1 )) || fail \

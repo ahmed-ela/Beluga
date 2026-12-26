@@ -9,7 +9,9 @@ module OpenSteamerHostSuccessor
   class ReleaseContract
     PROFILE_SCHEMA = "opensteamer.reviewed-host-successor-profile.v1"
     SESSION_DISPLAY_SCHEMA = "opensteamer.reviewed-host-successor-profile.v2"
+    SESSION_REPLACEMENT_SCHEMA = "opensteamer.reviewed-host-successor-profile.v3"
     BASELINE_SCHEMA = "opensteamer.independently-reviewed-current-host-baseline.v1"
+    COMMITTED_BASELINE_SCHEMA = "opensteamer.independently-reviewed-current-host-baseline.v3"
     PROVEN_BASELINE_SCHEMA = "opensteamer.independently-reviewed-current-host-baseline.v2"
     BUILD_SCHEMA = "opensteamer.independently-reviewed-prebuilt-host.v1"
     MODE = "independently-reviewed-current-baseline"
@@ -45,7 +47,12 @@ module OpenSteamerHostSuccessor
       @profile = read_record!({ "path" => path, "sha256" => expected_sha }, "successor profile")
       keys = %w[schema namespace source candidate baseline reference launchSnapshot]
       case @profile["schema"]
-      when SESSION_DISPLAY_SCHEMA
+      when SESSION_DISPLAY_SCHEMA, SESSION_REPLACEMENT_SCHEMA
+        if session_predecessor?
+          keys << "predecessorIdleDisplay"
+          Util.fail!("unsupported predecessor idle display contract") unless
+            @profile["predecessorIdleDisplay"] == "sole-apple-headless-1920x1080"
+        end
         keys += %w[candidateIdleDisplay idleAudioRoutes trialClient]
         client = @profile["trialClient"]
         Checks.shape!(client, %w[udid build], "physical trial client")
@@ -96,7 +103,11 @@ module OpenSteamerHostSuccessor
     end
 
     def session_scoped_display?
-      @profile.fetch("schema") == SESSION_DISPLAY_SCHEMA
+      @profile.fetch("schema") == SESSION_DISPLAY_SCHEMA || session_predecessor?
+    end
+
+    def session_predecessor?
+      @profile.fetch("schema") == SESSION_REPLACEMENT_SCHEMA
     end
 
     def self.reviewed_routes!(observations)
@@ -130,6 +141,7 @@ module OpenSteamerHostSuccessor
     def verify_baseline_evidence!
       Checks.file!({ "path" => @profile_path, "sha256" => @profile_sha }, "successor profile", mode: 0o600)
       Checks.file!(@profile.fetch("baseline"), "reviewed current baseline", mode: 0o600)
+      verify_committed_session_baseline! if session_predecessor?
       if @baseline["schema"] == PROVEN_BASELINE_SCHEMA
         prior_build = read_record!(@baseline.fetch("reviewedBuildEvidence"), "predecessor build evidence")
         Checks.file!(prior_build.fetch("buildLog"), "prior build log", mode: 0o600)
@@ -222,10 +234,85 @@ module OpenSteamerHostSuccessor
       Util.fail!("#{label} is malformed JSON: #{error.message}")
     end
 
+    # The prior build volume may no longer exist. Bind the retained local commit proof,
+    # sealed profile and full app inventory without treating them as a new build log.
+    def verify_committed_session_baseline!
+      receipt = @baseline.fetch("transaction")
+      fields = %w[namespace pointer profile journal result safety sourceCommit sourceTree]
+      Checks.shape!(receipt, fields, "committed session receipt")
+      namespace = receipt.fetch("namespace")
+      Util.fail!("invalid prior session namespace") unless namespace.is_a?(String) && namespace != @namespace &&
+        namespace.match?(/\Ahost-[a-z0-9]+(?:-[a-z0-9]+)*\z/) && namespace.bytesize <= 64
+      %w[pointer profile journal result safety].each { |k| Checks.hash!(receipt[k], 64, k) }
+      %w[sourceCommit sourceTree].each { |k| Checks.hash!(receipt[k], 40, k) }
+      root = Legacy::Pins::RUNTIME_ROOT
+      read = lambda do |path, sha|
+        Util.fail!("aliased predecessor evidence") unless File.realpath(path) == path
+        Util.exact_file!(path, sha, "committed predecessor evidence", mode: 0o600, owner: Process.euid)
+        bytes = File.binread(path, 65_537)
+        Util.fail!("predecessor evidence changed or oversized") unless bytes.bytesize <= 65_536 &&
+          Digest::SHA256.hexdigest(bytes) == sha
+        bytes
+      end
+      pointer = File.join(root, "active-paired-host-update-#{namespace}")
+      directory = read.call(pointer, receipt.fetch("pointer")).chomp
+      Util.fail!("unexpected predecessor transaction path") unless
+        File.dirname(directory) == File.join(root, "paired-host-updates-#{namespace}") &&
+        File.basename(directory).match?(/\Apaired-#{Regexp.escape(namespace)}-update-[a-z0-9-]+\z/) &&
+        File.realpath(directory) == directory
+      Util.directory!(directory, "committed predecessor transaction", mode: 0o700, owner: Process.euid)
+      bytes = read.call(File.join(directory, "successor-profile.json"), receipt.fetch("profile"))
+      prior = JSON.parse(bytes, object_class: Util::DuplicateRejectingHash)
+      candidate = prior.fetch("candidate")
+      Util.fail!("committed predecessor profile differs") unless
+        [SESSION_DISPLAY_SCHEMA, SESSION_REPLACEMENT_SCHEMA].include?(prior["schema"]) &&
+        prior["namespace"] == namespace && prior["candidateIdleDisplay"] == "sole-apple-headless-1920x1080" &&
+        prior.fetch("source").values_at("commit", "tree") == receipt.values_at("sourceCommit", "sourceTree") &&
+        %w[executableSHA256 frameworkSHA256 infoPlistSHA256 executableCDHash].all? { |k| candidate[k] == @baseline[k] } &&
+        prior.fetch("launchSnapshot").fetch("sha256") == @baseline["launchPlistSHA256"] &&
+        candidate.fetch("copyManifest").fetch("sha256") == @baseline.fetch("copyManifest").fetch("sha256")
+      read.call(File.join(directory, "v91-candidate-app-copy-manifest.txt"), candidate.fetch("copyManifest").fetch("sha256"))
+      journal = read.call(File.join(directory, "journal.log"), receipt.fetch("journal"))
+      result = read.call(File.join(directory, "result.txt"), receipt.fetch("result"))
+      safety = read.call(File.join(directory, "commit-safety-proof.txt"), receipt.fetch("safety"))
+      self.class.verify_session_commit!(receipt, candidate, journal, result, safety)
+    rescue JSON::ParserError, KeyError, Errno::ENOENT, TypeError
+      Util.fail!("incomplete committed predecessor evidence")
+    end
+
+    def self.verify_session_commit!(receipt, candidate, journal, result, safety)
+      lines = journal.lines.map(&:chomp)
+      order = %w[BEGUN INPUTS_VERIFIED STOP_INTENT INSTALL_HOLDS_VERIFIED PREDECESSOR_STOPPED PREDECESSOR_HELD
+                 CANDIDATE_PUBLISHED CANDIDATE_BOOTSTRAPPED READY_VERIFIED COMMIT_INTENT
+                 CANDIDATE_COMMIT_IRREVERSIBLE COMMITTED_CANDIDATE]
+      Util.fail!("incomplete predecessor journal") unless
+        lines.shift == "OPENSTEAMER_PAIRED_HOST_UPDATE_SUCCESSOR_#{receipt.fetch('profile')}" &&
+        lines.map { |line| line[/\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ STATE ([A-Z_]+)\z/, 1] } == order
+      shared = result.lines.drop(2)
+      Util.fail!("invalid predecessor result") unless result.lines.first(2).map(&:chomp) == [
+        "result=pending-terminal", "terminal_required=CANDIDATE_COMMIT_IRREVERSIBLE,COMMITTED_CANDIDATE"
+      ] && shared.size == 7 && shared[0].match?(/\Apid=[1-9][0-9]*\n\z/) &&
+        shared[1].match?(/\Anonce=[a-f0-9]{64}\n\z/) && shared[2] == "target=candidate\n" &&
+        shared[3] == "selected=#{Legacy::Pins::HEADLESS_DISPLAY_MODE}\n" &&
+        shared[4] == "candidate_executable_sha256=#{candidate.fetch('executableSHA256')}\n" &&
+        shared[5].match?(/\Apayload_manifest_sha256=[a-f0-9]{64}\n\z/) && shared[6].match?(/\Ahandoff_sha256=[a-f0-9]{64}\n\z/)
+      routes = "input=com.elamin.opensteamer.virtual-microphone.input output=BuiltInSpeakerDevice system=BuiltInSpeakerDevice"
+      Util.fail!("predecessor safety proof differs") unless safety ==
+        "result=success-pending-terminal\nterminal_required=COMMITTED_CANDIDATE\n" +
+        "point_of_no_return=CANDIDATE_COMMIT_IRREVERSIBLE\n" + shared.join +
+        "route_monitor=RESULT notifications=0 teardown=clean #{routes}\n"
+      true
+    end
+
     def validate_baseline!
       keys = %w[schema mode sourceBuildProvenance executableSHA256 frameworkSHA256 infoPlistSHA256 executableCDHash designatedRequirement launchPlistSHA256 copyManifest bundleVerifier observerDirectory]
       Util.fail!("expected an independently reviewed baseline") unless @baseline["mode"] == MODE
+      Util.fail!("session predecessors require a committed transaction") unless
+        session_predecessor? == (@baseline["schema"] == COMMITTED_BASELINE_SCHEMA)
       case @baseline["schema"]
+      when COMMITTED_BASELINE_SCHEMA
+        keys << "transaction"
+        Util.fail!("invalid committed baseline provenance") unless @baseline["sourceBuildProvenance"] == "retained-committed-session"
       when BASELINE_SCHEMA
         Util.fail!("baseline source provenance was not independently reviewed") unless @baseline["sourceBuildProvenance"] == "unestablished"
       when PROVEN_BASELINE_SCHEMA
@@ -262,6 +349,7 @@ module OpenSteamerHostSuccessor
       Checks.absolute!(@baseline["observerDirectory"], "baseline observer directory")
       Util.fail!("baseline observer directory differs from immutable trusted observer evidence") unless
         @baseline["observerDirectory"] == Legacy::Pins::OBSERVER_EVIDENCE
+      verify_committed_session_baseline! if session_predecessor?
     end
 
     def build_pins

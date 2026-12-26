@@ -81,6 +81,10 @@ module OpenSteamerV91Cutover
       @contract ? ["--media-integration-v1"] : []
     end
 
+    def predecessor_idle_display_mode
+      @contract&.session_predecessor? ? HEADLESS_DISPLAY_MODE : LIVE_DISPLAY_MODE
+    end
+
     def candidate_idle_display_mode
       @contract&.session_scoped_display? ? HEADLESS_DISPLAY_MODE : LIVE_DISPLAY_MODE
     end
@@ -105,8 +109,9 @@ module OpenSteamerV91Cutover
     SOURCE_UPSTREAM = "origin/fix/screen-quality-small-step"
     SOURCE_COMMIT = "0af3846c4c9c81411e87d6ab997fac55dddc1e5d"
     SOURCE_TREE = "d820ce85893abafabecde33735763d5082bc31d3"
-    TOOLING_ROOT = "/Volumes/t7/beluga-quality-step.idpzQO/source"
-    TOOLING_REMOTE_URL = "https://github.com/ahmedelami/opensteamer.git"
+    ARTIFACT_ROOT = File.expand_path("~/Documents/Codex/BelugaHostReleases").freeze
+    TOOLING_ROOT = File.join(ARTIFACT_ROOT, "source").freeze
+    TOOLING_REMOTE_URL = "https://github.com/ahmed-ela/Beluga.git"
     TOOLING_FILES = {
       "macOS/scripts/assemble-v91-sealed-host-oracle-capsule.sh" => 0o755,
       "macOS/scripts/opensteamer-host-v91-cutover-controller.rb" => 0o644,
@@ -177,13 +182,13 @@ module OpenSteamerV91Cutover
 
     ROUTE_MONITOR_SOURCE = File.expand_path("opensteamer-v91-coreaudio-route-monitor.swift", __dir__)
     ROUTE_MONITOR_SOURCE_SHA256 = "b7ffc3c939ff2b19d1f85305335b3363555a967a76b38b034db377209f88bf86"
-    SWIFTC = "/Volumes/t7/opensteamer-space-recovery-20260804/nonrepo/Xcode-26.6.0.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc"
+    SWIFTC = "/Library/Developer/CommandLineTools/usr/bin/swiftc"
     SWIFTC_LINK_TARGET = "swift-frontend"
-    SWIFTC_SHA256 = "2ed38571e92c0283091838c1649e27650ad9c99950288e883c7b2dc6c4ce89fb"
-    SWIFTC_IDENTITY = [16_777_240, 15_755_469].freeze
-    MACOS_SDK = "/Volumes/t7/opensteamer-space-recovery-20260804/nonrepo/Xcode-26.6.0.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.5.sdk"
-    MACOS_SDK_LINK_TARGET = "MacOSX.sdk"
-    MACOS_SDK_IDENTITY = [16_777_240, 15_672_618].freeze
+    SWIFTC_SHA256 = "f0bce5c648dcd580f0016ebd49c7a4db1cd501fe2b357b75e60dbe5667851e1e"
+    SWIFTC_IDENTITY = [File.stat("/System/Volumes/Data").dev, 7_277_952].freeze
+    MACOS_SDK = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"
+    MACOS_SDK_LINK_TARGET = "MacOSX26.5.sdk"
+    MACOS_SDK_IDENTITY = [File.stat("/System/Volumes/Data").dev, 7_281_185].freeze
     MACOS_SDK_SETTINGS_SHA256 = "f8d005f09381389167f9e0aeaa169bc9e7dff162ef22ca2fd8e98df7ff1acafe"
     ROUTE_MONITOR_READY = "READY input=BlackHole2ch_UID output=BuiltInSpeakerDevice system=BuiltInSpeakerDevice"
     ROUTE_MONITOR_RESULT = "RESULT notifications=0 teardown=clean input=BlackHole2ch_UID output=BuiltInSpeakerDevice system=BuiltInSpeakerDevice"
@@ -354,13 +359,13 @@ module OpenSteamerV91Cutover
       joined
     end
 
-    def regular_file!(path, label, mode: nil, owner: nil, links: 1)
+    def regular_file!(path, label, mode: nil, owner: nil, links: 1, flags: 0)
       stat = File.lstat(path)
       fail!("#{label} is not a regular non-symlink file") unless stat.file?
       fail!("#{label} has wrong owner") if owner && stat.uid != owner
       fail!("#{label} has wrong mode") if mode && (stat.mode & 0o7777) != mode
       fail!("#{label} has wrong hard-link count") if links && stat.nlink != links
-      clean_node_metadata!(path, label)
+      clean_node_metadata!(path, label, flags)
       stat
     rescue Errno::ENOENT
       fail!("#{label} is missing")
@@ -390,13 +395,13 @@ module OpenSteamerV91Cutover
       fail!("#{label} BSD flags are malformed")
     end
 
-    def clean_node_metadata!(path, label)
+    def clean_node_metadata!(path, label, flags = 0)
       listing = capture!("/bin/ls", "-lde", path).lines.first.to_s
       fail!("#{label} has an ACL") if listing.split.first.to_s.include?("+")
       stdout, stderr, status = Open3.capture3("/usr/bin/xattr", path)
       fail!("could not inspect #{label} xattrs: #{stderr.strip}") unless status.success?
       fail!("#{label} has extended attributes") unless stdout.empty?
-      fail!("#{label} has nonzero BSD flags") unless bsd_flags(path, label).zero?
+      fail!("#{label} has unexpected BSD flags") unless bsd_flags(path, label) == flags
       true
     end
 
@@ -1070,7 +1075,7 @@ module OpenSteamerV91Cutover
         "designatedRequirementReferenceDesignatedRequirement" => Pins.fetch(:APPROVED_PREDECESSOR_REFERENCE_DESIGNATED_REQUIREMENT),
         "toolingBranch" => Pins.fetch(:SOURCE_BRANCH),
         "toolingUpstream" => Pins.fetch(:SOURCE_UPSTREAM),
-        "toolingRemoteURL" => "https://github.com/ahmedelami/opensteamer.git",
+        "toolingRemoteURL" => "https://github.com/ahmed-ela/Beluga.git",
         "assemblerScriptRelativePath" => "macOS/scripts/assemble-v91-sealed-host-oracle-capsule.sh"
       }
       if Pins.contract
@@ -2005,7 +2010,13 @@ module OpenSteamerV91Cutover
         end
       end
       restore_display_if_needed!
-      wait_until!(15, "V90 display mode was not restored") { current_display_mode == Pins.fetch(:LIVE_DISPLAY_MODE) }
+      wait_until!(15, "predecessor display mode was not restored") do
+        begin
+          current_predecessor_display_mode == Pins.predecessor_idle_display_mode
+        rescue Failure
+          false
+        end
+      end
       31.times do
         verify_dynamic_process!(@rollback_pid, expected_cdhash: Pins.fetch(:V90_CDHASH))
         verify_installed_v90_bytes!
@@ -2035,7 +2046,7 @@ module OpenSteamerV91Cutover
         pid=#{@rollback_pid}
         nonce=#{@rollback_nonce}
         target=exact-v90
-        selected=#{Pins.fetch(:LIVE_DISPLAY_MODE)}
+        selected=#{Pins.predecessor_idle_display_mode}
       RESULT
       write_durable(
         File.join(@transaction, "rollback-result.txt"),
@@ -2507,6 +2518,9 @@ module OpenSteamerV91Cutover
     end
 
     def restore_display_if_needed!
+      # A session-scoped predecessor restores the Apple placeholder by retiring its owner.
+      # Never apply an owned-display mode to that placeholder. The caller probes it below.
+      return if Pins.predecessor_idle_display_mode == Pins::HEADLESS_DISPLAY_MODE
       return true if current_display_mode == Pins.fetch(:LIVE_DISPLAY_MODE)
       selector = helper_path("select-live-display-mode-v23")
       command!(selector, Pins.fetch(:LIVE_DISPLAY_MODE))
@@ -2523,19 +2537,21 @@ module OpenSteamerV91Cutover
       )
       compiler_link = File.lstat(Pins.fetch(:SWIFTC))
       Util.fail!("pinned swiftc path is not the reviewed symlink") unless
-        compiler_link.symlink? && compiler_link.uid == Process.euid && compiler_link.nlink == 1 &&
+        compiler_link.symlink? && compiler_link.uid.zero? && compiler_link.nlink == 1 &&
         File.readlink(Pins.fetch(:SWIFTC)) == Pins.fetch(:SWIFTC_LINK_TARGET)
       compiler = File.realpath(Pins.fetch(:SWIFTC))
-      compiler_stat = Util.regular_file!(compiler, "pinned swiftc executable", mode: 0o755, owner: Process.euid, links: 1)
+      # The Apple CLT compiler is root-owned and carries UF_COMPRESSED.
+      compiler_stat = Util.regular_file!(compiler, "pinned swiftc executable", mode: 0o755, owner: 0, links: 1, flags: 32)
+      Util.capture!("/usr/bin/codesign", "--verify", "--strict", "-R=anchor apple", compiler)
       Util.fail!("pinned swiftc filesystem identity changed") unless
         [compiler_stat.dev, compiler_stat.ino] == Pins.fetch(:SWIFTC_IDENTITY)
       Util.fail!("pinned swiftc executable digest mismatch") unless Util.sha256(Pins.fetch(:SWIFTC)) == Pins.fetch(:SWIFTC_SHA256)
       sdk_link = File.lstat(Pins.fetch(:MACOS_SDK))
       Util.fail!("pinned macOS SDK path is not the reviewed symlink") unless
-        sdk_link.symlink? && sdk_link.uid == Process.euid && sdk_link.nlink == 1 &&
+        sdk_link.symlink? && sdk_link.uid.zero? && sdk_link.nlink == 1 &&
         File.readlink(Pins.fetch(:MACOS_SDK)) == Pins.fetch(:MACOS_SDK_LINK_TARGET)
       sdk = File.realpath(Pins.fetch(:MACOS_SDK))
-      sdk_stat = Util.directory!(sdk, "pinned macOS SDK", mode: 0o755, owner: Process.euid)
+      sdk_stat = Util.directory!(sdk, "pinned macOS SDK", mode: 0o755, owner: 0)
       Util.fail!("pinned macOS SDK filesystem identity changed") unless
         [sdk_stat.dev, sdk_stat.ino] == Pins.fetch(:MACOS_SDK_IDENTITY)
       Util.exact_file!(
@@ -2543,7 +2559,7 @@ module OpenSteamerV91Cutover
         Pins.fetch(:MACOS_SDK_SETTINGS_SHA256),
         "pinned macOS SDK settings",
         mode: 0o644,
-        owner: Process.euid
+        owner: 0
       )
       true
     rescue Errno::ENOENT
@@ -3195,7 +3211,8 @@ module OpenSteamerV91Cutover
       verify_dynamic_process!(observed.pid, expected_start: observed.start, expected_cdhash: Pins.fetch(:V90_CDHASH))
       verify_routes!
       verify_pairing_metadata!
-      Util.fail!("live display selection differs from pinned V90") unless current_display_mode == Pins.fetch(:LIVE_DISPLAY_MODE)
+      Util.fail!("live display selection differs from pinned predecessor") unless
+        current_predecessor_display_mode == Pins.predecessor_idle_display_mode
       session = observe_predecessor_session!(observed, prior_session)
       observed.assert_same!(capture_predecessor_runtime_snapshot!)
       @predecessor_runtime ||= observed
@@ -3566,6 +3583,10 @@ module OpenSteamerV91Cutover
       true
     end
 
+    def current_predecessor_display_mode
+      current_candidate_display_mode(Pins.predecessor_idle_display_mode)
+    end
+
     def current_candidate_display_mode(expected = Pins.candidate_idle_display_mode)
       return current_display_mode if expected == Pins.fetch(:LIVE_DISPLAY_MODE)
       Util.fail!("unsupported idle display contract") unless expected == Pins::HEADLESS_DISPLAY_MODE
@@ -3841,7 +3862,7 @@ module OpenSteamerV91Cutover
       Util.fail!("rollback transaction is not terminal") unless prior == "ROLLED_BACK_EXACT_V90"
       result = File.join(transaction, "rollback-result.txt")
       Util.regular_file!(result, "rollback result", mode: 0o600, owner: Process.euid)
-      expected = /\Aresult=pending-terminal\nterminal_required=ROLLED_BACK_EXACT_V90\npid=[1-9][0-9]*\nnonce=[0-9a-f]{64}\ntarget=exact-v90\nselected=#{Regexp.escape(Pins.fetch(:LIVE_DISPLAY_MODE))}\n\z/
+      expected = /\Aresult=pending-terminal\nterminal_required=ROLLED_BACK_EXACT_V90\npid=[1-9][0-9]*\nnonce=[0-9a-f]{64}\ntarget=exact-v90\nselected=#{Regexp.escape(Pins.predecessor_idle_display_mode)}\n\z/
       Util.fail!("rollback result proof differs") unless Pins.record_in(File.binread(result)).match?(expected)
       stdout = File.join(transaction, "sticky-coreaudio-route-monitor.stdout")
       Util.regular_file!(stdout, "rollback CoreAudio stdout", mode: 0o600, owner: Process.euid)
@@ -4476,7 +4497,33 @@ module OpenSteamerV91Cutover
     end
 
     def verify_copy_stable_manifest_fixture!
-      source_parent = Dir.mktmpdir("v91-copy-source-", "/Volumes/t7")
+      # Keep a real cross-volume copy oracle even on a Mac with just one disk.
+      # Only synthetic fixture bytes go on this temporary image.
+      scratch = Dir.mktmpdir("v91-volume-", Pins::ARTIFACT_ROOT)
+      image = File.join(scratch, "fixture.dmg")
+      mount = File.join(scratch, "volume")
+      Dir.mkdir(mount, 0o700)
+      Util.capture!("/usr/bin/hdiutil", "create", "-quiet", "-size", "24m", "-fs", "HFS+",
+                    "-volname", "BelugaCopyTest", image)
+      Util.capture!("/usr/bin/hdiutil", "attach", "-quiet", "-nobrowse", "-owners", "on",
+                    "-mountpoint", mount, image)
+      volume = File.stat(mount).dev
+      assert("fixture image mounted") { volume != File.stat(scratch).dev }
+      verify_cross_volume_copy!(mount)
+    ensure
+      if volume && volume != File.stat(scratch).dev
+        assert("fixture volume unchanged") { File.stat(mount).dev == volume }
+        Util.capture!("/usr/bin/hdiutil", "detach", "-quiet", mount)
+      end
+      if scratch && File.directory?(mount) && File.stat(mount).dev == File.stat(scratch).dev
+        Dir.rmdir(mount)
+        File.unlink(image) if File.file?(image)
+        Dir.rmdir(scratch)
+      end
+    end
+
+    def verify_cross_volume_copy!(mount)
+      source_parent = Dir.mktmpdir("v91-copy-source-", mount)
       destination_parent = Dir.mktmpdir("v91-copy-destination-")
       source = File.join(source_parent, "Fixture.app")
       destination = File.join(destination_parent, "Fixture.app")

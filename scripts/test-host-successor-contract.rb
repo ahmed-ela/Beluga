@@ -147,6 +147,50 @@ class HostSuccessorContractTest < Minitest::Test
     rejects(/unsupported candidate idle display/) { contract }
   end
 
+  def test_session_replacement_requires_real_prior_evidence_and_both_headless_probes
+    @profile.merge!("schema" => Successor::ReleaseContract::SESSION_REPLACEMENT_SCHEMA,
+                    "candidateIdleDisplay" => "sole-apple-headless-1920x1080",
+                    "predecessorIdleDisplay" => "sole-apple-headless-1920x1080",
+                    "idleAudioRoutes" => session_routes, "trialClient" => trial_client)
+    rejects(/committed transaction/) { contract }
+    @profile["predecessorIdleDisplay"] = "portrait"
+    rejects(/unsupported predecessor idle/) { contract }
+    host = Engine::RealHost.new
+    calls = []
+    host.define_singleton_method(:current_display_mode) { raise "owned-display probe must not run" }
+    host.define_singleton_method(:probe_headless_display!) { calls << :headless }
+    host.define_singleton_method(:command!) { |*| raise "cannot set mode on a placeholder" }
+    Engine::Pins.stub(:predecessor_idle_display_mode, Engine::Pins::HEADLESS_DISPLAY_MODE) do
+      host.send(:restore_display_if_needed!)
+      assert_equal Engine::Pins::HEADLESS_DISPLAY_MODE, host.send(:current_predecessor_display_mode)
+      assert_equal [:headless], calls
+      host.define_singleton_method(:probe_headless_display!) { raise Engine::Failure, "display still owned" }
+      rejects(/still owned/) { host.send(:current_predecessor_display_mode) }
+    end
+  end
+
+  def test_retained_commit_requires_matching_generation_manifest_and_terminal_states
+    receipt = { "profile" => "e" * 64 }
+    candidate = { "executableSHA256" => "a" * 64 }
+    states = %w[BEGUN INPUTS_VERIFIED STOP_INTENT INSTALL_HOLDS_VERIFIED PREDECESSOR_STOPPED PREDECESSOR_HELD
+                CANDIDATE_PUBLISHED CANDIDATE_BOOTSTRAPPED READY_VERIFIED COMMIT_INTENT CANDIDATE_COMMIT_IRREVERSIBLE COMMITTED_CANDIDATE]
+    journal = "OPENSTEAMER_PAIRED_HOST_UPDATE_SUCCESSOR_#{receipt["profile"]}\n" +
+              states.map { |s| "2026-11-29T19:16:21Z STATE #{s}\n" }.join
+    shared = "pid=123\nnonce=#{'a' * 64}\ntarget=candidate\nselected=#{Engine::Pins::HEADLESS_DISPLAY_MODE}\n" +
+             "candidate_executable_sha256=#{'a' * 64}\npayload_manifest_sha256=#{'b' * 64}\nhandoff_sha256=#{'c' * 64}\n"
+    result = "result=pending-terminal\nterminal_required=CANDIDATE_COMMIT_IRREVERSIBLE,COMMITTED_CANDIDATE\n" + shared
+    safety = "result=success-pending-terminal\nterminal_required=COMMITTED_CANDIDATE\npoint_of_no_return=CANDIDATE_COMMIT_IRREVERSIBLE\n" +
+             shared + "route_monitor=RESULT notifications=0 teardown=clean input=com.elamin.opensteamer.virtual-microphone.input " +
+             "output=BuiltInSpeakerDevice system=BuiltInSpeakerDevice\n"
+    verify = Successor::ReleaseContract.method(:verify_session_commit!)
+    assert verify.call(receipt, candidate, journal, result, safety)
+    rejects(/journal/) { verify.call(receipt, candidate, journal.lines[0...-1].join, result, safety) }
+    rejects(/journal/) { verify.call(receipt, candidate, journal.sub("READY_VERIFIED", "FAILED"), result, safety) }
+    rejects(/predecessor result/) { verify.call(receipt, candidate, journal, result.sub("1920x1080", "1080x1920"), safety) }
+    rejects(/proof differs/) { verify.call(receipt, candidate, journal, result, safety.sub("pid=123", "pid=124")) }
+    rejects(/proof differs/) { verify.call(receipt, candidate, journal, result, safety.sub("notifications=0", "notifications=1")) }
+  end
+
   def test_stability_requires_the_native_headless_probe
     host = Engine::RealHost.new
     host.define_singleton_method(:current_display_mode) { Engine::Pins::LIVE_DISPLAY_MODE }
@@ -261,7 +305,7 @@ class HostSuccessorContractTest < Minitest::Test
     rejects(/identity changed/) { trial.trial_app!(@root, copy, report) }
   end
 
-  def test_trial_plist_stays_on_native_volume_while_evidence_stays_on_artifact_volume
+  def test_trial_plist_and_private_evidence_have_distinct_directories_on_the_internal_volume
     host = Engine::SessionDisplayPhysicalTrial.new
     host.instance_variable_set(:@transaction, @root)
     bytes = "verified launch fixture"
@@ -270,7 +314,10 @@ class HostSuccessorContractTest < Minitest::Test
     dir = File.dirname(staged)
     assert_equal File.realpath(Engine::Util.capture!("/usr/bin/getconf", "DARWIN_USER_TEMP_DIR").strip), File.dirname(dir)
     assert_equal File.stat("/System/Volumes/Data").dev, File.stat(staged).dev
-    refute_equal File.stat(@root).dev, File.stat(staged).dev
+    assert_equal File.stat(@root).dev, File.stat(staged).dev
+    refute_equal File.stat(@root).ino, File.stat(dir).ino
+    refute staged.start_with?(@root + "/")
+    refute dir.start_with?(Engine::Pins::ARTIFACT_ROOT + "/")
     assert_equal 0o700, File.stat(dir).mode & 0o777
     assert_equal 0o600, File.stat(staged).mode & 0o777
     assert host.send(:verify_native_launch_plist!)

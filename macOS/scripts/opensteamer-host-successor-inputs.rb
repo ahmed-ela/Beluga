@@ -33,12 +33,17 @@ module OpenSteamerHostSuccessorInputs
     end
 
     # Admission precedes reads/copies/creation. A lexical denylist is insufficient on
-    # case-insensitive APFS and through firmlinks. Only the reviewed artifact volume
-    # is admitted, and every existing ancestor is checked without following aliases.
+    # case-insensitive APFS and through firmlinks. Require private internal storage
+    # and check all existing ancestors without following aliases or crossing mounts.
     def artifact_path!(path, label)
       absolute!(path, label)
       Util.fail!("#{label} must be below the approved artifact root, outside installed/runtime roots") unless
-        path.start_with?("/Volumes/t7/")
+        path.start_with?(Legacy::Pins::ARTIFACT_ROOT + "/")
+      root = Legacy::Pins::ARTIFACT_ROOT
+      root_stat = File.lstat(root)
+      Util.fail!("#{label} requires the private internal artifact root") unless
+        root_stat.directory? && root_stat.uid == Process.euid && (root_stat.mode & 0o7777) == 0o700 &&
+        root_stat.dev == File.stat("/System/Volumes/Data").dev && File.realpath(root) == root
       protected_ids = ["/Applications", Legacy::Pins::RUNTIME_ROOT].each_with_object([]) do |root, ids|
         next unless File.exist?(root)
         stat = File.stat(root)
@@ -49,9 +54,10 @@ module OpenSteamerHostSuccessorInputs
         if File.exist?(ancestor) || File.symlink?(ancestor)
           stat = File.lstat(ancestor)
           Util.fail!("#{label} traverses an alias") if stat.symlink? || File.realpath(ancestor) != ancestor
+          Util.fail!("#{label} crosses an artifact volume boundary") unless stat.dev == root_stat.dev
           Util.fail!("#{label} aliases an installed/runtime root") if protected_ids.include?([stat.dev, stat.ino])
         end
-        break if ancestor == "/Volumes/t7"
+        break if ancestor == root
         ancestor = File.dirname(ancestor)
       end
       path
