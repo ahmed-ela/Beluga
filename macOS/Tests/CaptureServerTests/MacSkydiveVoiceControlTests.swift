@@ -28,6 +28,25 @@ final class MacSkydiveVoiceControlTests: XCTestCase {
         XCTAssertEqual(unmute.next(nil), .finish(.unavailable))
     }
 
+    func testStoppedVoiceOnlyStartsOnAnExplicitUnmuteAndRequiresReadback() {
+        var status = Operation(command: .status)
+        var mute = Operation(command: .mute)
+        var unmute = Operation(command: .unmute)
+        XCTAssertEqual(status.next(.startVoice), .finish(.muted))
+        XCTAssertEqual(mute.next(.startVoice), .finish(.muted))
+        XCTAssertEqual(unmute.next(.startVoice), .press)
+        XCTAssertEqual(unmute.next(.startVoice), .wait)
+        XCTAssertEqual(unmute.next(nil), .wait)
+        XCTAssertEqual(unmute.next(.unmute), .wait)
+        XCTAssertEqual(unmute.next(.expand(.listening)), .finish(.listening))
+    }
+
+    func testLocalStopWhileExpandingNeverRestartsVoice() {
+        var unmute = Operation(command: .unmute)
+        XCTAssertEqual(unmute.next(.expand(.muted)), .press)
+        XCTAssertEqual(unmute.next(.startVoice), .finish(.muted))
+    }
+
     func testCollapsedLauncherExpandsOnceAndMuteRequiresReadback() {
         var mute = Operation(command: .mute)
         XCTAssertEqual(mute.next(.expand(.listening)), .press)
