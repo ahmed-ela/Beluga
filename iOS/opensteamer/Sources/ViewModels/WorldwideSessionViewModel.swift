@@ -3953,6 +3953,28 @@ final class WorldwideSessionViewModel: ObservableObject {
         screenPresentationIsVisible(lease) && isRemoteInputAvailable
     }
 
+    func skydiveVoice(
+        _ command: WebRTCSkydiveVoiceCommand,
+        for lease: WorldwideScreenPresentationLease,
+        inputSessionID: UUID
+    ) async -> WebRTCSkydiveVoiceState {
+        guard !Task.isCancelled, remoteInputIsAvailable(for: lease),
+              screenMediaViewerFence(for: lease)?.forceCover != true,
+              let capability = remoteInputCapability, capability.supportsSkydiveVoice,
+              capability.inputSessionID == inputSessionID,
+              let authorization = remoteInputAuthorization, let source = peer else {
+            return .unconfirmed
+        }
+        let result = try? await source.requestSkydiveVoice(
+            command, capability: capability, authorization: authorization
+        )
+        guard !Task.isCancelled, peer === source, remoteInputIsAvailable(for: lease),
+              screenMediaViewerFence(for: lease)?.forceCover != true,
+              remoteInputAuthorization === authorization,
+              remoteInputCapability == capability else { return .unconfirmed }
+        return result ?? .unconfirmed
+    }
+
     func retireScreenPresentationLease(_ lease: WorldwideScreenPresentationLease) {
         guard currentScreenPresentationLease == lease else { return }
         if focusedWindowResizeState.interaction?.binding.lease == lease {
@@ -7670,7 +7692,7 @@ final class WorldwideSessionViewModel: ObservableObject {
                 sourceGeneration: generation
             )
 
-        case .inputRequestReceived:
+        case .inputRequestReceived, .skydiveVoiceRequestReceived:
             // Only the Mac host receives viewer input requests.
             break
 

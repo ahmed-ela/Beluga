@@ -770,16 +770,33 @@ struct WorldwideScreenViewerView: View {
                         .accessibilityIdentifier("worldwideFocusedWindowMoveHint")
                 }
                 HStack(spacing: 10) {
-                    focusedWindowButton(
-                        mode: .move,
-                        containerSize: containerSize,
-                        videoSize: controlVideoSize
-                    )
-                    focusedWindowButton(
-                        mode: .resize,
-                        containerSize: containerSize,
-                        videoSize: controlVideoSize
-                    )
+                    let windowButtons = HStack(spacing: 10) {
+                        focusedWindowButton(
+                            mode: .move,
+                            containerSize: containerSize,
+                            videoSize: controlVideoSize
+                        )
+                        focusedWindowButton(
+                            mode: .resize,
+                            containerSize: containerSize,
+                            videoSize: controlVideoSize
+                        )
+                    }
+                    ViewThatFits(in: .horizontal) {
+                        windowButtons
+                        windowButtons.labelStyle(.titleOnly)
+                        windowButtons.labelStyle(.iconOnly)
+                    }
+                    if let capability = viewModel.remoteInputCapability,
+                       capability.supportsSkydiveVoice, remoteInputPresentationAvailability.pointer {
+                        SkydiveVoiceButton { command in
+                            await viewModel.skydiveVoice(
+                                command, for: lease, inputSessionID: capability.inputSessionID
+                            )
+                        }
+                        .id(capability.inputSessionID)
+                        .layoutPriority(1)
+                    }
                 }
             }
             .padding(.horizontal, 16)
@@ -1149,5 +1166,105 @@ private struct FocusedWindowOverlayClipShape: Shape {
 
     func path(in rect: CGRect) -> Path {
         Path(clipRect ?? rect)
+    }
+}
+
+private struct SkydiveVoiceButton: View {
+    let perform: @MainActor (WebRTCSkydiveVoiceCommand) async -> WebRTCSkydiveVoiceState
+    @State private var state: WebRTCSkydiveVoiceState?
+    private enum Request {
+        case refresh
+        case tap(WebRTCSkydiveVoiceCommand)
+    }
+    @State private var commands: AsyncStream<Request>.Continuation?
+    @State private var pending = false
+
+    var body: some View {
+        Button {
+            guard let commands, !pending else { return }
+            pending = true
+            commands.yield(.tap(action))
+        } label: {
+            HStack(spacing: 6) {
+                if pending || state == nil {
+                    ProgressView().controlSize(.small).tint(.white)
+                } else {
+                    Image(systemName: icon)
+                }
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("Skydive").font(.callout.weight(.semibold))
+                    Text(status).font(.caption2.weight(.medium))
+                }
+            }
+            .lineLimit(1)
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.large)
+        .tint(state == .listening ? .green : state == .muted ? .gray : .blue)
+        .disabled(commands == nil || pending || state == nil)
+        .accessibilityIdentifier("worldwideSkydiveVoiceButton")
+        .accessibilityLabel("Skydive microphone")
+        .accessibilityValue(status)
+        .accessibilityHint(action == .mute ? "Mute Skydive on the Mac"
+            : action == .unmute ? "Resume listening on the Mac" : "Check Skydive on the Mac")
+        .task {
+            // Serialize a tap with any status read in flight. Only a tap can change listening.
+            let (stream, sender) = AsyncStream<Request>.makeStream(
+                bufferingPolicy: .bufferingNewest(1)
+            )
+            commands = sender
+            defer { sender.finish() }
+            sender.yield(.refresh)
+            for await request in stream {
+                guard !Task.isCancelled else { return }
+                let result: WebRTCSkydiveVoiceState
+                switch request {
+                case .refresh: result = await perform(.status)
+                case .tap(let action): result = await perform(action)
+                }
+                guard !Task.isCancelled else { return }
+                state = result
+                if case .tap = request { pending = false }
+            }
+        }
+        .task {
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(6)) } catch { return }
+                if !pending { commands?.yield(.refresh) }
+            }
+        }
+        .onDisappear {
+            commands?.finish()
+            commands = nil
+            pending = false
+            state = nil
+        }
+    }
+
+    private var action: WebRTCSkydiveVoiceCommand {
+        switch state {
+        case .listening: .mute
+        case .muted: .unmute
+        default: .status
+        }
+    }
+
+    private var icon: String {
+        switch state {
+        case .listening: "mic.fill"
+        case .muted: "mic.slash.fill"
+        default: "arrow.clockwise"
+        }
+    }
+
+    private var status: String {
+        if pending { return "Checking…" }
+        switch state {
+        case .listening: return "Listening"
+        case .muted: return "Muted"
+        case .unavailable: return "Unavailable"
+        case .unconfirmed: return "Tap to retry"
+        case nil: return "Checking…"
+        }
     }
 }

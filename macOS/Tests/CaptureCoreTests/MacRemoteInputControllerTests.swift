@@ -67,6 +67,37 @@ final class MacRemoteInputControllerTests: XCTestCase {
         )
     }
 
+    func testAppControlRequiresCurrentOwnerSessionDisplayAndBothPermissions() {
+        let system = MockMacRemoteInputSystem()
+        let controller = makeController(system: system)
+        let owner = MacRemoteInputOwnerToken()
+        var performed = 0
+        func attempt(_ token: MacRemoteInputOwnerToken, _ show: UInt64, _ id: UUID) -> Bool {
+            controller.withCurrentInputOwner(
+                screenRequestID: show, inputSessionID: id, ownerToken: token
+            ) {
+                performed += 1
+                return true
+            }
+        }
+        XCTAssertFalse(attempt(owner, showID, sessionID))
+        XCTAssertEqual(controller.arm(
+            displayID: displayID, screenRequestID: showID, inputSessionID: sessionID, ownerToken: owner
+        ), .armed)
+        XCTAssertTrue(attempt(owner, showID, sessionID))
+        XCTAssertFalse(attempt(MacRemoteInputOwnerToken(), showID, sessionID))
+        XCTAssertFalse(attempt(owner, showID + 1, sessionID))
+        XCTAssertFalse(attempt(owner, showID, UUID()))
+        system.permissions = .init(accessibilityTrusted: false, postEventAllowed: true)
+        XCTAssertFalse(attempt(owner, showID, sessionID))
+        system.permissions = .init(accessibilityTrusted: true, postEventAllowed: false)
+        XCTAssertFalse(attempt(owner, showID, sessionID))
+        system.permissions = .init(accessibilityTrusted: true, postEventAllowed: true)
+        system.bounds = nil
+        XCTAssertFalse(attempt(owner, showID, sessionID))
+        XCTAssertEqual(performed, 1)
+    }
+
     func testLatestOwnerWinsAndStaleOwnerCannotRevokeOrReplaceGeometry() throws {
         let system = MockMacRemoteInputSystem()
         system.bounds = CGRect(x: 0, y: 0, width: 1_920, height: 1_080)
