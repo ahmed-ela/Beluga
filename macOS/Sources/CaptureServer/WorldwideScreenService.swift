@@ -2314,6 +2314,15 @@ actor WorldwideScreenService {
         case .inputRequestReceived(let request, authorization: let authorization):
             await handleRemoteInputRequest(request, authorization: authorization)
 
+        case .skydiveVoiceRequestReceived(let request, let authorization):
+            // Keep Hide and transport revocation responsive while waiting for launcher readback.
+            Task {
+                let state = await applySkydiveVoice(request, authorization: authorization)
+                try? await sourcePeer.sendSkydiveVoiceReply(
+                    for: request, state: state, authorization: authorization
+                )
+            }
+
         case .inputFeedbackReceived:
             // Only the viewer receives host input feedback.
             break
@@ -4629,7 +4638,8 @@ actor WorldwideScreenService {
         let authorization = WebRTCInputAuthorization()
         let capability = Self.remoteInputCapability(
             inputSessionID: inputSessionID,
-            screenRequestID: screenRequestID
+            screenRequestID: screenRequestID,
+            supportsSkydiveVoice: featureProfile == .fullPrimary && MacSkydiveVoiceControl.isRunning
         )
         switch remoteInputController.prepareArm(
             displayID: captureDisplayID,
@@ -4738,9 +4748,42 @@ actor WorldwideScreenService {
         }
     }
 
-    /// Holds input, capture, then the exact forwarding authorization across the irreversible OS
-    /// event post. The forwarding token is acquired before the sink lock, matching every other
-    /// token-to-sink call site; sink transitions detach under lock and revoke only after unlock.
+    private func applySkydiveVoice(
+        _ request: WebRTCSkydiveVoiceRequest,
+        authorization: WebRTCInputAuthorization
+    ) async -> WebRTCSkydiveVoiceState {
+        guard featureProfile == .fullPrimary, let capability = activeInputCapability,
+              request.matches(capability), authorization === activeInputAuthorization,
+              authorization.isValid else { return .unavailable }
+
+        var operation = MacSkydiveVoiceControl.Operation(command: request.command)
+        let deadline = ContinuousClock.now + .seconds(1.5)
+        while !Task.isCancelled, authorization.isValid, ContinuousClock.now < deadline {
+            let button = await MacSkydiveVoiceControl.currentButton()
+            let step = operation.next(button?.control)
+            guard ContinuousClock.now < deadline else { break }
+            let allowed = withAuthorizedCapture(capability, authorization: authorization) {
+                remoteInputController.withCurrentInputOwner(
+                    screenRequestID: request.screenRequestID,
+                    inputSessionID: request.inputSessionID,
+                    ownerToken: remoteInputOwnerToken
+                ) {
+                    step != .press || button?.pressIfUnchanged() == true
+                }
+            }
+            guard allowed == true else {
+                if activeInputAuthorization === authorization,
+                   !remoteInputController.permissionStatus().isAuthorized {
+                    revokeRemoteInputAuthorization()
+                }
+                return .unconfirmed
+            }
+            if case .finish(let state) = step { return state }
+            try? await Task.sleep(for: .milliseconds(70))
+        }
+        return .unconfirmed
+    }
+
     private func injectRemoteInputIfAuthorized(
         _ request: WebRTCInputRequest,
         authorization: WebRTCInputAuthorization
@@ -4756,49 +4799,48 @@ actor WorldwideScreenService {
         guard Self.remoteInputActionIsSupported(request.action, capability: capability) else {
             return WorldwideRemoteInputInjectionOutcome(.rejected(.staleSession))
         }
-        guard
-              captureDisplayID != nil,
-              captureSource != nil,
+        if let outcome = withAuthorizedCapture(capability, authorization: authorization, perform: {
+            injectRemoteInput(request)
+        }) {
+            return outcome
+        }
+        // Classify a transition only after every nonrecursive authorization lock is released.
+        guard authorization.isValid, activeInputAuthorization === authorization,
+              activeInputCapability == capability else {
+            return WorldwideRemoteInputInjectionOutcome(.rejected(.staleSession))
+        }
+        return remoteInputCaptureUnavailableResult()
+    }
+
+    /// Holds input, capture, then the exact forwarding authorization across the irreversible OS
+    /// event post. The forwarding token is acquired before the sink lock, matching every other
+    /// token-to-sink call site; sink transitions detach under lock and revoke only after unlock.
+    private func withAuthorizedCapture<Result>(
+        _ capability: WebRTCInputCapability,
+        authorization: WebRTCInputAuthorization,
+        perform: () -> Result
+    ) -> Result? {
+        guard captureDisplayID != nil, captureSource != nil,
               let expectedCaptureAuthorization = captureAuthorization,
               let expectedForwardingAuthorization = captureForwardingAuthorization,
-              captureSink?.allowsActiveUse(
-                  authorizedBy: expectedForwardingAuthorization
-              ) == true
-        else {
-            return remoteInputCaptureUnavailableResult()
-        }
+              captureSink?.allowsActiveUse(authorizedBy: expectedForwardingAuthorization) == true
+        else { return nil }
 
-        do {
-            let result: WorldwideRemoteInputInjectionOutcome? =
-                try authorization.withValidAuthorization {
-                try expectedCaptureAuthorization.withValidAuthorization {
-                    try expectedForwardingAuthorization.withValidAuthorization {
-                        guard activeInputAuthorization === authorization,
-                              activeInputCapability == capability,
-                              captureAuthorization === expectedCaptureAuthorization,
-                              captureForwardingAuthorization ===
-                                  expectedForwardingAuthorization,
-                              captureSink?.allowsActiveUseWhileAuthorizationHeld(
-                                  expectedForwardingAuthorization
-                              ) == true,
-                              captureSource != nil,
-                              captureDisplayID != nil,
-                              transportAllowsCapture else {
-                            return nil
-                        }
-                        return injectRemoteInput(request)
-                    }
+        return try? authorization.withValidAuthorization {
+            try expectedCaptureAuthorization.withValidAuthorization {
+                try expectedForwardingAuthorization.withValidAuthorization {
+                    guard activeInputAuthorization === authorization,
+                          activeInputCapability == capability,
+                          captureAuthorization === expectedCaptureAuthorization,
+                          captureForwardingAuthorization === expectedForwardingAuthorization,
+                          captureSink?.allowsActiveUseWhileAuthorizationHeld(
+                              expectedForwardingAuthorization
+                          ) == true,
+                          captureSource != nil, captureDisplayID != nil,
+                          transportAllowsCapture else { return nil }
+                    return perform()
                 }
             }
-            // Classify a transition only after every nonrecursive authorization lock is released.
-            return result ?? remoteInputCaptureUnavailableResult()
-        } catch {
-            guard authorization.isValid,
-                  activeInputAuthorization === authorization,
-                  activeInputCapability == capability else {
-                return WorldwideRemoteInputInjectionOutcome(.rejected(.staleSession))
-            }
-            return remoteInputCaptureUnavailableResult()
         }
     }
 
@@ -4963,7 +5005,8 @@ actor WorldwideScreenService {
     /// Builds the additive host capability installed only after the controller arms successfully.
     nonisolated static func remoteInputCapability(
         inputSessionID: UUID,
-        screenRequestID: UInt64
+        screenRequestID: UInt64,
+        supportsSkydiveVoice: Bool = false
     ) -> WebRTCInputCapability {
         WebRTCInputCapability(
             inputSessionID: inputSessionID,
@@ -4974,7 +5017,8 @@ actor WorldwideScreenService {
             supportsFocusedWindowResizeScaleRebinding: true,
             supportsFocusedWindowMove: true,
             supportsFocusedWindowMoveScaleRebinding: true,
-            supportsFocusedWindowMoveRecoverableOffscreen: true
+            supportsFocusedWindowMoveRecoverableOffscreen: true,
+            supportsSkydiveVoice: supportsSkydiveVoice
         )
     }
 

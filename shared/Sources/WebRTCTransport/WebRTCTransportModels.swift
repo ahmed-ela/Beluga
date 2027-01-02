@@ -174,6 +174,10 @@ public enum WebRTCTransportEvent: Sendable {
         WebRTCInputRequest,
         authorization: WebRTCInputAuthorization
     )
+    case skydiveVoiceRequestReceived(
+        WebRTCSkydiveVoiceRequest,
+        authorization: WebRTCInputAuthorization
+    )
     /// The host's result for a viewer input request. Duplicate feedback is suppressed.
     case inputFeedbackReceived(WebRTCInputFeedback)
     /// The input capability was fail-closed independently of screen media/control state.
