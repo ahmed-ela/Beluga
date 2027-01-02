@@ -3809,6 +3809,12 @@ public actor WebRTCPeer {
     private var activeViewerInputCapability: WebRTCInputCapability?
     private var activeHostInputAuthorization: WebRTCInputAuthorization?
     private var activeViewerInputAuthorization: WebRTCInputAuthorization?
+    private var lastSkydiveVoiceID: UInt64 = 0
+    private var hostSkydiveVoiceRequest: WebRTCSkydiveVoiceRequest?
+    private var viewerSkydiveVoiceRequest: (
+        request: WebRTCSkydiveVoiceRequest,
+        continuation: AsyncStream<WebRTCSkydiveVoiceState>.Continuation
+    )?
     private var nextInputRequestID: UInt64 = 1
     private var highestReceivedInputRequestID: UInt64?
     // Request histories deliberately retain only authorization-binding metadata. In particular,
@@ -5366,6 +5372,87 @@ public actor WebRTCPeer {
         sentInputFeedback[id] = feedback
     }
 
+    public func requestSkydiveVoice(
+        _ command: WebRTCSkydiveVoiceCommand,
+        capability: WebRTCInputCapability,
+        authorization: WebRTCInputAuthorization
+    ) async throws -> WebRTCSkydiveVoiceState {
+        try ensureOpen()
+        guard role == .viewer, capability == activeViewerInputCapability,
+              capability.supportsSkydiveVoice, authorization === activeViewerInputAuthorization,
+              viewerSkydiveVoiceRequest == nil, lastSkydiveVoiceID < UInt64.max else {
+            throw WebRTCTransportError.inputUnavailable
+        }
+        let request = WebRTCSkydiveVoiceRequest(
+            id: lastSkydiveVoiceID + 1, capability: capability, command: command
+        )
+        let data = try JSONEncoder().encode(ControlChannelMessage.skydiveVoiceRequest(request))
+        let (stream, continuation) = AsyncStream<WebRTCSkydiveVoiceState>.makeStream(
+            bufferingPolicy: .bufferingNewest(1)
+        )
+        try authorization.withValidAuthorization {
+            try Task.checkCancellation()
+            try sendRemoteInputControlData(data)
+            lastSkydiveVoiceID = request.id
+            viewerSkydiveVoiceRequest = (request, continuation)
+        }
+        let timeout = Task {
+            try await Task.sleep(for: .seconds(3))
+            continuation.finish()
+        }
+        defer {
+            timeout.cancel()
+            continuation.finish()
+            if viewerSkydiveVoiceRequest?.request == request,
+               authorization === activeViewerInputAuthorization {
+                viewerSkydiveVoiceRequest = nil
+            }
+        }
+        for await state in stream {
+            guard !Task.isCancelled, authorization === activeViewerInputAuthorization,
+                  authorization.isValid else { break }
+            return state
+        }
+        return .unconfirmed
+    }
+
+    private func receiveSkydiveVoiceRequest(_ request: WebRTCSkydiveVoiceRequest) {
+        guard role == .host, request.matches(activeHostInputCapability),
+              let authorization = activeHostInputAuthorization, authorization.isValid,
+              request.id > lastSkydiveVoiceID else { return }
+        lastSkydiveVoiceID = request.id
+        guard hostSkydiveVoiceRequest == nil else { return }
+        hostSkydiveVoiceRequest = request
+        emit(.skydiveVoiceRequestReceived(request, authorization: authorization))
+    }
+
+    public func sendSkydiveVoiceReply(
+        for request: WebRTCSkydiveVoiceRequest,
+        state: WebRTCSkydiveVoiceState,
+        authorization: WebRTCInputAuthorization
+    ) throws {
+        try ensureOpen()
+        guard role == .host, request == hostSkydiveVoiceRequest,
+              request.matches(activeHostInputCapability),
+              authorization === activeHostInputAuthorization else {
+            throw WebRTCTransportError.inputUnavailable
+        }
+        defer { hostSkydiveVoiceRequest = nil }
+        let reply = WebRTCSkydiveVoiceReply(request: request, state: state)
+        let data = try JSONEncoder().encode(ControlChannelMessage.skydiveVoiceReply(reply))
+        try authorization.withValidAuthorization {
+            try sendRemoteInputControlData(data)
+        }
+    }
+
+    private func receiveSkydiveVoiceReply(_ reply: WebRTCSkydiveVoiceReply) {
+        guard role == .viewer, let pending = viewerSkydiveVoiceRequest,
+              pending.request == reply.request, reply.request.matches(activeViewerInputCapability),
+              activeViewerInputAuthorization?.isValid == true else { return }
+        pending.continuation.yield(reply.state)
+        pending.continuation.finish()
+    }
+
     public func currentInputCapability() -> WebRTCInputCapability? {
         role == .host ? activeHostInputCapability : activeViewerInputCapability
     }
@@ -5771,6 +5858,10 @@ public actor WebRTCPeer {
 
     var isTransportHealthyForMediaForTesting: Bool {
         isTransportHealthyForMedia()
+    }
+
+    func receiveControlChannelDataForTesting(_ data: Data) {
+        receiveControlChannelData(data)
     }
 
     func receiveMalformedControlMessageForTesting() {
@@ -9926,6 +10017,10 @@ public actor WebRTCPeer {
                 receiveInputRequest(request)
             case .inputFeedback(let feedback):
                 receiveInputFeedback(feedback)
+            case .skydiveVoiceRequest(let request):
+                receiveSkydiveVoiceRequest(request)
+            case .skydiveVoiceReply(let reply):
+                receiveSkydiveVoiceReply(reply)
             case .remoteMediaState(let envelope):
                 receiveRemoteMediaState(envelope)
             case .mediaHandoffOffer(let envelope):
@@ -11402,6 +11497,10 @@ public actor WebRTCPeer {
     }
 
     private func resetInputHistories() {
+        lastSkydiveVoiceID = 0
+        hostSkydiveVoiceRequest = nil
+        viewerSkydiveVoiceRequest?.continuation.finish()
+        viewerSkydiveVoiceRequest = nil
         highestReceivedInputRequestID = nil
         sentInputRequests.removeAll(keepingCapacity: true)
         sentInputRequestOrder.removeAll(keepingCapacity: true)
@@ -13319,6 +13418,8 @@ enum ControlChannelMessage: Codable, Equatable, Sendable {
     case acknowledgement(WebRTCControlAcknowledgement)
     case input(WebRTCInputRequest)
     case inputFeedback(WebRTCInputFeedback)
+    case skydiveVoiceRequest(WebRTCSkydiveVoiceRequest)
+    case skydiveVoiceReply(WebRTCSkydiveVoiceReply)
     case remoteMediaState(WebRTCRemoteMediaStateEnvelope)
     case remoteMediaStateRefresh(WebRTCRemoteMediaStateRefreshEnvelope)
     case remoteMediaCommand(WebRTCRemoteMediaCommandEnvelope)
@@ -13349,6 +13450,8 @@ enum ControlChannelMessage: Codable, Equatable, Sendable {
         case acknowledgement = "ack"
         case input
         case inputFeedback
+        case skydiveVoiceRequest
+        case skydiveVoiceReply
         case remoteMediaState
         case remoteMediaStateRefresh
         case remoteMediaCommand
@@ -13374,6 +13477,8 @@ enum ControlChannelMessage: Codable, Equatable, Sendable {
         case acknowledgement
         case input
         case inputFeedback
+        case skydiveVoiceRequest
+        case skydiveVoiceReply
         case remoteMediaState
         case remoteMediaStateRefresh
         case remoteMediaCommand
@@ -13416,6 +13521,14 @@ enum ControlChannelMessage: Codable, Equatable, Sendable {
             )
         case .input:
             self = .input(try container.decode(WebRTCInputRequest.self, forKey: .input))
+        case .skydiveVoiceRequest:
+            self = .skydiveVoiceRequest(
+                try container.decode(WebRTCSkydiveVoiceRequest.self, forKey: .skydiveVoiceRequest)
+            )
+        case .skydiveVoiceReply:
+            self = .skydiveVoiceReply(
+                try container.decode(WebRTCSkydiveVoiceReply.self, forKey: .skydiveVoiceReply)
+            )
         case .inputFeedback:
             self = .inputFeedback(
                 try container.decode(WebRTCInputFeedback.self, forKey: .inputFeedback)
@@ -13549,6 +13662,12 @@ enum ControlChannelMessage: Codable, Equatable, Sendable {
         case .inputFeedback(let feedback):
             try container.encode(Kind.inputFeedback, forKey: .kind)
             try container.encode(feedback, forKey: .inputFeedback)
+        case .skydiveVoiceRequest(let request):
+            try container.encode(Kind.skydiveVoiceRequest, forKey: .kind)
+            try container.encode(request, forKey: .skydiveVoiceRequest)
+        case .skydiveVoiceReply(let reply):
+            try container.encode(Kind.skydiveVoiceReply, forKey: .kind)
+            try container.encode(reply, forKey: .skydiveVoiceReply)
         case .remoteMediaState(let update):
             try container.encode(Kind.remoteMediaState, forKey: .kind)
             try container.encode(update, forKey: .remoteMediaState)

@@ -18,6 +18,7 @@ public struct WebRTCInputCapability: Codable, Equatable, Sendable {
     public let supportsFocusedWindowMove: Bool
     public let supportsFocusedWindowMoveScaleRebinding: Bool
     public let supportsFocusedWindowMoveRecoverableOffscreen: Bool
+    public let supportsSkydiveVoice: Bool
 
     public init(
         inputSessionID: UUID,
@@ -30,12 +31,14 @@ public struct WebRTCInputCapability: Codable, Equatable, Sendable {
         supportsFocusedWindowResizeScaleRebinding: Bool = false,
         supportsFocusedWindowMove: Bool = false,
         supportsFocusedWindowMoveScaleRebinding: Bool = false,
-        supportsFocusedWindowMoveRecoverableOffscreen: Bool = false
+        supportsFocusedWindowMoveRecoverableOffscreen: Bool = false,
+        supportsSkydiveVoice: Bool = false
     ) {
         self.protocolVersion = protocolVersion
         self.inputSessionID = inputSessionID
         self.screenRequestID = screenRequestID
         self.maxMessageBytes = maxMessageBytes
+        self.supportsSkydiveVoice = supportsSkydiveVoice
         self.supportsPrimaryDrag = supportsPrimaryDrag
         self.supportsScroll = supportsScroll
         self.supportsFocusedWindowResize = supportsFocusedWindowResize
@@ -60,6 +63,7 @@ public struct WebRTCInputCapability: Codable, Equatable, Sendable {
         case supportsFocusedWindowMove
         case supportsFocusedWindowMoveScaleRebinding
         case supportsFocusedWindowMoveRecoverableOffscreen
+        case supportsSkydiveVoice
     }
 
     public init(from decoder: any Decoder) throws {
@@ -68,6 +72,11 @@ public struct WebRTCInputCapability: Codable, Equatable, Sendable {
         let inputSessionID = try container.decode(UUID.self, forKey: .inputSessionID)
         let screenRequestID = try container.decode(UInt64.self, forKey: .screenRequestID)
         let maxMessageBytes = try container.decode(Int.self, forKey: .maxMessageBytes)
+        let supportsSkydiveVoice = if container.contains(.supportsSkydiveVoice) {
+            try container.decode(Bool.self, forKey: .supportsSkydiveVoice)
+        } else {
+            false
+        }
         let supportsPrimaryDrag = if container.contains(.supportsPrimaryDrag) {
             try container.decode(Bool.self, forKey: .supportsPrimaryDrag)
         } else {
@@ -133,7 +142,8 @@ public struct WebRTCInputCapability: Codable, Equatable, Sendable {
             supportsFocusedWindowMoveScaleRebinding:
                 supportsFocusedWindowMoveScaleRebinding,
             supportsFocusedWindowMoveRecoverableOffscreen:
-                supportsFocusedWindowMoveRecoverableOffscreen
+                supportsFocusedWindowMoveRecoverableOffscreen,
+            supportsSkydiveVoice: supportsSkydiveVoice
         )
     }
 
@@ -149,6 +159,9 @@ public struct WebRTCInputCapability: Codable, Equatable, Sendable {
         try container.encode(inputSessionID, forKey: .inputSessionID)
         try container.encode(screenRequestID, forKey: .screenRequestID)
         try container.encode(maxMessageBytes, forKey: .maxMessageBytes)
+        if supportsSkydiveVoice {
+            try container.encode(true, forKey: .supportsSkydiveVoice)
+        }
         try container.encode(supportsPrimaryDrag, forKey: .supportsPrimaryDrag)
         try container.encode(supportsScroll, forKey: .supportsScroll)
         try container.encode(supportsFocusedWindowResize, forKey: .supportsFocusedWindowResize)

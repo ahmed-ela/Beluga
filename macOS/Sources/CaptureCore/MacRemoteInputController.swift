@@ -631,6 +631,25 @@ public final class MacRemoteInputController: @unchecked Sendable {
         }
     }
 
+    /// Serialize an app-specific action with changes to the global input owner.
+    /// The caller holds the transport token and handles permission loss after releasing it.
+    package func withCurrentInputOwner(
+        screenRequestID: UInt64,
+        inputSessionID: UUID,
+        ownerToken: MacRemoteInputOwnerToken,
+        perform: () -> Bool
+    ) -> Bool {
+        withLock {
+            guard allowRemoteControl, !isPermanentlyInvalidated,
+                  let session = matchingSession(
+                      screenRequestID: screenRequestID, inputSessionID: inputSessionID
+                  ),
+                  session.ownerToken == ownerToken, hasCurrentPermissions(),
+                  validDisplayBounds(for: session.displayID) != nil else { return false }
+            return perform()
+        }
+    }
+
     /// Arms only if no newer ordinary Show has already activated global ownership.
     @discardableResult
     public func arm(
