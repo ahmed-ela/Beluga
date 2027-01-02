@@ -3,10 +3,10 @@ import ApplicationServices
 import Security
 import WebRTCTransport
 
-/// Only the voice launcher's named controls are eligible. The adjacent unlabeled button
-/// ends the session, so a changed or inaccessible launcher must fail closed.
+/// Only named voice controls are eligible. The launcher's unlabeled button ends the session.
 enum MacSkydiveVoiceControl {
     enum Control: Equatable, Sendable {
+        case startVoice
         case expand(WebRTCSkydiveVoiceState)
         case mute
         case unmute
@@ -29,7 +29,8 @@ enum MacSkydiveVoiceControl {
             switch self {
             case .expand(let state): state
             case .mute: .listening
-            case .unmute: .muted
+            // The phone reports the microphone state. A stopped session is also off.
+            case .startVoice, .unmute: .muted
             }
         }
     }
@@ -57,6 +58,8 @@ enum MacSkydiveVoiceControl {
             }
             // AXPress can succeed before the accessibility tree updates. Never repeat a toggle.
             guard !pressed else { return .wait }
+            // If the user stopped voice while we were expanding a launcher, respect that stop.
+            if expanded && control == .startVoice { return .finish(.muted) }
             if case .expand = control {
                 guard !expanded else { return .wait }
                 expanded = true
@@ -96,10 +99,12 @@ enum MacSkydiveVoiceControl {
     static func currentButton() async -> Button? {
         guard AXIsProcessTrusted(), let app = signedApplication() else { return nil }
         let root = AXUIElementCreateApplication(app.processIdentifier)
-        let windows = attribute(root, kAXWindowsAttribute) as? [AXUIElement] ?? []
+        guard let windows = attribute(root, kAXWindowsAttribute) as? [AXUIElement] else {
+            return nil
+        }
         guard let launcher = windows.first(where: {
             attribute($0, kAXTitleAttribute) as? String == "Skydive Launcher"
-        }) else { return nil }
+        }) else { return startVoiceButton(in: root, app: app) }
 
         let deadline = ContinuousClock.now + .milliseconds(350)
         var elements = [launcher]
@@ -138,6 +143,46 @@ enum MacSkydiveVoiceControl {
     // This immutable AX reference is handed to the service once, for the final guarded press.
     private struct Target: @unchecked Sendable {
         let element: AXUIElement
+    }
+
+    /// The launcher disappears when voice ends. Only an explicit unmute may start it again.
+    private static func startVoiceButton(in root: AXUIElement, app: NSRunningApplication) -> Button? {
+        guard let bar = attribute(root, kAXMenuBarAttribute),
+              CFGetTypeID(bar) == AXUIElementGetTypeID(),
+              let session = uniqueChild(of: bar as! AXUIElement, role: kAXMenuBarItemRole, title: "Session"),
+              let menus = attribute(session, kAXChildrenAttribute) as? [AXUIElement], menus.count == 1,
+              attribute(menus[0], kAXRoleAttribute) as? String == kAXMenuRole,
+              let start = uniqueChild(of: menus[0], role: kAXMenuItemRole, title: "Start Voice"),
+              let stop = uniqueChild(of: menus[0], role: kAXMenuItemRole, title: "Stop Skydive"),
+              canStartVoice(start: start, stop: stop) else { return nil }
+
+        let target = Target(element: start)
+        let stopped = Target(element: stop)
+        return Button(control: .startVoice) {
+            guard !app.isTerminated,
+                  canStartVoice(start: target.element, stop: stopped.element) else { return false }
+            AXUIElementSetMessagingTimeout(target.element, 0.25)
+            return AXUIElementPerformAction(target.element, kAXPressAction as CFString) == .success
+        }
+    }
+
+    private static func uniqueChild(
+        of parent: AXUIElement, role: String, title: String
+    ) -> AXUIElement? {
+        guard let children = attribute(parent, kAXChildrenAttribute) as? [AXUIElement],
+              children.count <= 32 else { return nil }
+        let matches = children.filter {
+            attribute($0, kAXTitleAttribute) as? String == title &&
+            attribute($0, kAXRoleAttribute) as? String == role
+        }
+        return matches.count == 1 ? matches[0] : nil
+    }
+
+    private static func canStartVoice(start: AXUIElement, stop: AXUIElement) -> Bool {
+        attribute(start, kAXTitleAttribute) as? String == "Start Voice" &&
+        attribute(start, kAXEnabledAttribute) as? Bool == true &&
+        attribute(stop, kAXTitleAttribute) as? String == "Stop Skydive" &&
+        attribute(stop, kAXEnabledAttribute) as? Bool == false
     }
 
     private static func voiceControl(_ element: AXUIElement) -> Control? {
